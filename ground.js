@@ -12,7 +12,7 @@
  * 選ばせないのは、どちらを見るべきかが時刻で決まりきっているから。
  */
 
-import { parseHSD, hsdUrl } from "./hsd.js";
+import { parseHSD, hsdUrl , getBytes } from "./hsd.js";
 import { composite, sunElevation } from "./rgb.js";
 import { regrid } from "./live.js";
 
@@ -31,9 +31,7 @@ export function pickProduct(when, lon, lat) {
 }
 
 async function band(slot, jp, b, decompress, box, nx, ny, stride) {
-  const r = await fetch(hsdUrl(slot, b, jp));
-  if (!r.ok) throw new Error(`${b} HTTP ${r.status}`);
-  const raw = await decompress(new Uint8Array(await r.arrayBuffer()));
+  const raw = await decompress(new Uint8Array(await getBytes(hsdUrl(slot, b, jp))));
   const d = parseHSD(raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength),
                      { stride });
   return regrid(d, stride, box, nx, ny);

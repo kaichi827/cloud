@@ -169,3 +169,21 @@ export function forward(p, lonDeg, latDeg) {
   const x = Math.atan2(-r2, r1) / D2R, y = Math.asin(-r3 / rn) / D2R;
   return { col: p.coff + x * sx2 * p.cfac, line: p.loff + y * sx2 * p.lfac };
 }
+
+/* 時間切れ付きの取得。回線が詰まったとき fetch は永遠に待つので、
+   必ずこれを通す。黙って止まるのがいちばん困る。 */
+export async function getBytes(url, ms = 40000, tries = 2) {
+  let last;
+  for (let k = 0; k < tries; k++) {
+    try {
+      const r = await fetch(url, { signal: AbortSignal.timeout(ms) });
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      return await r.arrayBuffer();
+    } catch (e) {
+      last = e;
+      if (e.name === "TimeoutError" || e.name === "AbortError")
+        last = new Error(`${Math.round(ms / 1000)}秒たっても応答がありません`);
+    }
+  }
+  throw last;
+}

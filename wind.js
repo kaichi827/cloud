@@ -38,7 +38,7 @@ export async function fetchWind(hPa, box) {
     + `?latitude=${lats.join(",")}&longitude=${lons.join(",")}`
     + `&hourly=${v.join(",")}&models=gfs_global&timeformat=unixtime`
     + "&past_hours=6&forecast_hours=3&timezone=UTC";
-  const r = await fetch(u);
+  const r = await fetch(u, { signal: AbortSignal.timeout(30000) });
   if (!r.ok) {
     let why = `HTTP ${r.status}`;
     try { const e = await r.json(); if (e.reason) why += `: ${e.reason}`; } catch (_) {}

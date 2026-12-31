@@ -19,7 +19,8 @@ let times = null, timesAt = 0;
 /** 実況の時刻一覧。5 分ごとに更新されるので、2 分より古ければ取り直す。 */
 export async function fetchTimes() {
   if (times && Date.now() - timesAt < 120000) return times;
-  const r = await fetch(`${BASE}/targetTimes_N1.json`);
+  const r = await fetch(`${BASE}/targetTimes_N1.json`,
+    { signal: AbortSignal.timeout(15000) });
   if (!r.ok) throw new Error(`targetTimes HTTP ${r.status}`);
   times = await r.json();
   timesAt = Date.now();

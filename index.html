@@ -171,9 +171,26 @@ let windBand=[];        // 風速の段ごとの {vao, n}
 let windTip=null;       // 流線の先端（向きを示す点）
 let coast=null;
 let bmp=[],cpu=null;                       // フレームの画像と、CPU 側の現フレーム
-/* ブロックは格子ひとつにつき1個で固定。選べるようにしていたが、
-   読むべき形はひとつに決まっているので外した。 */
-const BSIZE=1;
+/* ブロックは格子ひとつにつき1個。選べるようにしていたが、
+   読むべき形はひとつに決まっているので外した。
+   ただし1枡は頂点が8.2M個になる。手元の機械は60fpsで回るが、
+   非力な端末だと描画が止まり、ひどいときは文脈ごと落ちて画面が固まる。
+   追いつかないと分かったときだけ、黙って粗くする。 */
+let BSIZE=1;
+const FT=[]; let ftLast=0;
+function watchSpeed(){
+  const t=performance.now();
+  if(ftLast){
+    FT.push(t-ftLast);
+    if(FT.length>12){
+      FT.shift();
+      const m=[...FT].sort((a,b)=>a-b)[6];
+      if(m>110&&BSIZE<4){ BSIZE*=2; FT.length=0;
+        console.warn(`描画が追いつかないのでブロックを${BSIZE}枡に粗くしました`); }
+    }
+  }
+  ftLast=t;
+}
 let st={vex:12,coast:true,sat:false,alpha:100,rain:false,wind:0};
 let cam={az:0.0,el:0.58,dist:1.24,tx:0,ty:0},drag=null,need=true;
 let GEO={};                                 // 箱の寸法と緯度経度の対応
@@ -354,8 +371,12 @@ W.onmessage=e=>{ const r=wq.get(e.data.id); if(!r) return; wq.delete(e.data.id);
   e.data.err ? r.rej(new Error(e.data.err)) : r.res(new Uint8Array(e.data.ab)); };
 const unzip=(u8)=>new Promise((res,rej)=>{
   const id=++wid; wq.set(id,{res,rej});
+  /* Worker が黙り込んだときのために時間切れを置く。
+     無いと解凍待ちのまま永遠に「読み込み中…」が残る。 */
+  setTimeout(()=>{ if(wq.delete(id)) rej(new Error("解凍が30秒で終わりませんでした")); },30000);
   const ab=u8.buffer.slice(u8.byteOffset,u8.byteOffset+u8.byteLength);
   W.postMessage({id,buf:ab},[ab]); });
+const say=(t)=>{ const m=$("msg"); if(m) m.textContent=t; };
 
 async function loadAll(){
   obs={lon:[DOMAIN.lon0,DOMAIN.lon1], lat:[DOMAIN.lat0,DOMAIN.lat1],
@@ -631,6 +652,13 @@ function buildCoast(){
 
 /* ======================================================= 初期化 */
 function initGL(){
+  const _cv=$("gl");
+  _cv.addEventListener("webglcontextlost",e=>{
+    e.preventDefault();
+    const d=document.createElement("div"); d.id="msg";
+    d.textContent="描画が重すぎて止まりました。\n再読み込みしてください。";
+    document.body.appendChild(d);
+  });
   const cv=$("gl");
   gl=cv.getContext("webgl2",{antialias:true,alpha:false});
   if(!gl) throw new Error("WebGL2 が使えません");
@@ -692,6 +720,7 @@ function initGL(){
   }
 
   gl.enable(gl.DEPTH_TEST);
+  gl.cullFace(gl.BACK);
   gl.clearColor(0.027,0.043,0.071,1);
   resize();
   /* 縦長の画面だと横の画角が狭くて箱がはみ出る。最初の距離を画面比で決める。
@@ -776,7 +805,12 @@ function draw(){
     gl.uniform1f(u("uCellsX"),cx);
     /* 横の 1 ブロックと同じ見た目の高さになる刻み = ちゃんと立方体になる */
     gl.uniform1f(u("uStep"),Math.max(0.012,(BSIZE/(GEO.nx-1))/zScale()));
+    /* 立方体の裏面は見えないので捨てる。断片の仕事が半分になる。
+       地図やリボンは裏表が揃っていないので、ここだけで効かせる。 */
+    gl.enable(gl.CULL_FACE);
     gl.drawArrays(gl.TRIANGLES,0,cx*cy*36);
+    gl.disable(gl.CULL_FACE);
+    watchSpeed();
     if(st.alpha<100) gl.disable(gl.BLEND);
   }
   if(st.coast&&progLine&&GEO.coastVao){
@@ -1030,6 +1064,7 @@ function pick(e){
 /* ======================================================= 起動 */
 (async()=>{
   try{
+    say("気温を取得中…");
     await loadAll();
     if(!obs.frames.length&&!obs.forecast.length)
       throw new Error("ひまわりのデータが取れませんでした。");
@@ -1037,17 +1072,24 @@ function pick(e){
     buildTL();
     bindUI();
     buildLeg();
+    say("ひまわりの画像を取得中…");
     await getFrame(TL.length-1);
     let k=TL.length-1;
     for(let i=TL.length-1;i>=0;i--) if(TL[i].k==="obs"){k=i;break;}
     setCur(k);
+    say("地図を描いています…");
     buildCoast();
-  buildMap();
+    buildMap();
+    /* 1 枚目は頂点が多く、描き始めると数百ミリ秒ほど固まる。
+       先に 1 回ブラウザへ返して「読み込み中…」を消した画面を出してから描く。
+       そうしないと、消したはずの文字が出たまま固まって見える。 */
+    await new Promise(r=>requestAnimationFrame(r));
     $("msg").remove();
+    await new Promise(r=>requestAnimationFrame(r));
     draw();
     setInterval(drawTicks,60000);
   }catch(err){
-    $("msg").textContent="読み込みに失敗しました\n\n"+err.message;
+    say("読み込みに失敗しました\n\n"+err.message);
     console.error(err);
   }
 })();

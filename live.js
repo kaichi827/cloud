@@ -10,7 +10,7 @@
  * こちらはジオポテンシャル高度を一緒にもらえるので近似が一段減っている。
  */
 
-import { parseHSD, hsdUrl, inverse } from "./hsd.js";
+import { parseHSD, hsdUrl, inverse , getBytes } from "./hsd.js";
 
 export const TB_LO = 190, TB_HI = 310;   // PNG の保存レンジ [K]。fetch_obs.py と同じ
 export const CLOUD_DT = 8;               // 地表気温からこれだけ低ければ雲 [K]
@@ -193,9 +193,7 @@ export function toRGBA(tbGrid, P, box, nx, ny, flTop) {
 
 /** B13 を落として RGBA まで通す。decompress は外から渡す（Worker を使うため）。 */
 export async function buildFrame(slot, jp, P, box, nx, ny, flTop, decompress, stride = 1) {
-  const r = await fetch(hsdUrl(slot, "B13", jp));
-  if (!r.ok) throw new Error(`B13 HTTP ${r.status}`);
-  const raw = await decompress(new Uint8Array(await r.arrayBuffer()));
+  const raw = await decompress(new Uint8Array(await getBytes(hsdUrl(slot, "B13", jp))));
   const d = parseHSD(raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength),
                      { stride });
   return { rgba: toRGBA(regrid(d, stride, box, nx, ny), P, box, nx, ny, flTop), meta: d };
