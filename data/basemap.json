@@ -1,0 +1,30 @@
+{
+ "style": "pale",
+ "zoom": 6,
+ "ext": "png",
+ "styles": {
+  "pale": {
+   "url": "tiles/pale/{z}/{x}/{y}.png",
+   "ext": "png"
+  }
+ },
+ "x": [
+  53,
+  58
+ ],
+ "y": [
+  22,
+  27
+ ],
+ "tileSize": 256,
+ "lon": [
+  122.0,
+  148.0
+ ],
+ "lat": [
+  24.0,
+  46.0
+ ],
+ "attribution": "地理院タイル（国土地理院）",
+ "url": "tiles/pale/{z}/{x}/{y}.png"
+}

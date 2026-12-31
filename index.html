@@ -1,0 +1,784 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<title>雲みる — ひまわり実況の雲頂</title>
+<meta name="claude:search" content="気象衛星ひまわり9号の実況から求めた雲頂高度を、日本周辺の地図の上に立体のブロックとして積み上げて見せる3Dビューア。開くたびにNOAAのAWSから最新のひまわり画像を直接読み込み、10分刻みで直近2時間ぶんを再生できる。カーソルを当てるとその雲の雲頂フライトレベルが読める。色は雲頂の高さ一本で、灰がFL000、白がFL100、黄がFL200、橙がFL300、赤がFL400、紫がFL480。航空のSIGMETのTOP FLと同じ読み方ができる。パイロットが積乱雲の頂を越えられるか判断するための道具で、雲みる365のような3D気象可視化サイトに近い。">
+<style>
+:root{
+  --fg:#eaf0f7; --dim:#8c9bb0; --line:rgba(255,255,255,.14);
+  --panel:rgba(14,20,30,.72); --accent:#58b4ff; --sky:#070b12;
+}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;height:100%;overflow:hidden;background:var(--sky);color:var(--fg);
+  font:13px/1.5 "Hiragino Sans","Helvetica Neue",system-ui,sans-serif}
+canvas{display:block;width:100%;height:100%;touch-action:none;cursor:grab}
+canvas.drag{cursor:grabbing}
+#wrap{position:fixed;inset:0}
+
+.panel{position:fixed;background:var(--panel);border:1px solid var(--line);
+  border-radius:10px;backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px)}
+
+/* ---- 左上: いまの時刻 ---- */
+#head{top:12px;left:12px;padding:10px 14px;min-width:220px}
+#when{font-size:19px;font-weight:600;letter-spacing:.02em;display:flex;
+  align-items:baseline;gap:9px}
+#badge{font-size:10.5px;font-weight:600;letter-spacing:.1em;padding:2px 7px;
+  border-radius:4px;background:var(--accent);color:#06101d}
+#badge.fc{background:#b58b4a;color:#120c02}
+#sub{font-size:11px;color:var(--dim);margin-top:3px}
+
+/* ---- 右上: ひとそろいの操作 ---- */
+#ctl{top:58px;right:12px;padding:10px 12px;width:206px}
+#gear{top:12px;right:12px;width:36px;height:36px;padding:0;border-radius:50%;
+  color:var(--fg);font-size:15px;cursor:pointer;line-height:34px;text-align:center}
+#gear:hover{border-color:var(--accent)}
+body.bare #ctl,body.bare #cred{display:none}
+#ctl .lab{font-size:10px;letter-spacing:.09em;color:var(--dim);margin:0 0 5px}
+#ctl .lab:not(:first-child){margin-top:11px}
+.seg{display:flex;border:1px solid var(--line);border-radius:6px;overflow:hidden}
+.seg button{flex:1;border:0;background:transparent;color:var(--fg);font:inherit;
+  font-size:11px;padding:5px 2px;cursor:pointer}
+.seg button.on{background:var(--accent);color:#06101d;font-weight:600}
+.rowc{display:flex;align-items:center;gap:8px;margin-top:9px}
+.rowc input[type=range]{flex:1;min-width:0;accent-color:var(--accent)}
+.rowc span{font-size:10.5px;color:var(--dim);width:36px;text-align:right}
+label.ck{display:flex;align-items:center;gap:7px;font-size:11.5px;margin-top:9px;
+  cursor:pointer}
+label.ck input{accent-color:var(--accent)}
+
+/* ---- 下: 時間軸 ---- */
+#bar{bottom:12px;left:12px;right:12px;padding:9px 13px 7px;display:flex;
+  align-items:center;gap:12px}
+#play{flex:none;width:34px;height:34px;border-radius:50%;border:1px solid var(--line);
+  background:transparent;color:var(--fg);font-size:12px;cursor:pointer}
+#play:hover{border-color:var(--accent)}
+#tlwrap{flex:1;min-width:0}
+#tl{width:100%;margin:0;accent-color:var(--accent)}
+#ticks{position:relative;height:13px;font-size:9.5px;color:var(--dim)}
+#ticks i{position:absolute;transform:translateX(-50%);font-style:normal;
+  white-space:nowrap}
+#nowline{position:absolute;top:-17px;width:1px;height:14px;background:#fff6;
+  transform:translateX(-50%)}
+
+/* ---- 高さの凡例 ---- */
+#leg{bottom:70px;left:12px;padding:7px 11px 7px;width:304px}
+#legbar{height:9px;border-radius:3px;background:linear-gradient(
+  90deg,#9ea8b5 0%,#f2f5f7 21%,#fae170 42%,#f2993f 63%,#d94036 83%,#a81b5c 100%)}
+/* 色の折れ目がそのまま FL100 刻みになっている。目盛りをそこに置く。 */
+#legtick{position:relative;height:4px}
+#legtick i{position:absolute;top:0;width:1px;height:4px;background:var(--dim);opacity:.75}
+#legtx{position:relative;height:12px;font-size:9px;color:var(--fg);
+  letter-spacing:-.01em;
+  font-variant-numeric:tabular-nums}
+#legtx span{position:absolute;top:0;transform:translateX(-50%);white-space:nowrap}
+#legtx span:first-child{transform:none}
+#legtx span:last-child{transform:translateX(-100%)}
+#legttl{font-size:10px;letter-spacing:.08em;color:var(--dim);margin-bottom:4px}
+
+#read{position:fixed;pointer-events:none;padding:4px 8px;border-radius:6px;
+  background:rgba(8,13,22,.9);border:1px solid var(--line);font-size:11.5px;
+  display:none;white-space:nowrap}
+#cred{right:12px;bottom:70px;padding:5px 9px;font-size:9.5px;color:var(--dim);
+  text-align:right;line-height:1.5}
+#msg{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;
+  font-size:13px;color:var(--dim);background:var(--sky);z-index:9;text-align:center;
+  padding:24px;white-space:pre-line}
+
+@media (max-width:640px){
+  /* 携帯では操作パネルが画面の真ん中にかぶるので、最初はたたんでおく */
+  #ctl{width:auto;left:12px;top:auto;bottom:96px;right:12px}
+  /* 凡例は携帯でも出す。色だけ見えても高さが読めないと意味がない。 */
+  #leg{bottom:64px;left:10px;right:10px;width:auto;padding:6px 10px}
+  #cred{display:none}
+  #head{padding:8px 11px}
+  #when{font-size:16px}
+}
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="gl"></canvas></div>
+
+<div class="panel" id="head">
+  <div id="when"><span id="whenT">—</span><span id="badge">実況</span></div>
+  <div id="sub"></div>
+</div>
+
+<button class="panel" id="gear" title="操作を隠す／出す">✕</button>
+
+<div class="panel" id="ctl">
+  <p class="lab">雲の形</p>
+  <div class="seg" id="segShape">
+    <button data-v="0">なめらか</button>
+    <button data-v="1" class="on">ブロック</button>
+  </div>
+  <div class="rowc" id="bsRow">
+    <input type="range" id="bsize" min="1" max="10" step="1" value="4">
+    <span id="bsizeV">4</span></div>
+  <p class="lab">高さの強調</p>
+  <div class="rowc"><input type="range" id="vex" min="2" max="60" step="1" value="12">
+    <span id="vexV">12×</span></div>
+</div>
+
+<div class="panel" id="leg">
+  <div id="legttl">雲頂の高さ</div>
+  <div id="legbar"></div>
+  <div id="legtick"></div>
+  <div id="legtx"></div>
+</div>
+
+<div class="panel" id="bar">
+  <button id="play">▶</button>
+  <div id="tlwrap">
+    <input type="range" id="tl" min="0" max="0" step="1" value="0">
+    <div id="ticks"><div id="nowline" style="display:none"></div></div>
+  </div>
+</div>
+
+<div id="read"></div>
+<div class="panel" id="cred">雲頂: ひまわり9号 AHI B13 / NOAA Open Data<br>
+  気温: GFS (Open-Meteo)　地図: 地理院タイル（国土地理院）</div>
+<div id="msg">読み込み中…</div>
+
+<script type="module">
+import { latestSlot } from "./hsd.js";
+import { fetchProfiles, buildFrame } from "./live.js";
+const $=i=>document.getElementById(i);
+/* 配信用に組み直したときは index.html の隣に data/ が来るので、
+   build_site.py が window.WX_BASE を差し込んで上書きする。 */
+const DATA=new URLSearchParams(location.search).get("d")||"data";
+const BASE=window.WX_BASE||DATA;
+const R_EARTH=6371.0, FT_KM=0.0003048;
+const tms=s=>Date.parse(s.length<=17?s.replace("Z",":00Z"):s);
+const jst=s=>{const d=new Date(tms(s)+324e5),p=n=>String(n).padStart(2,"0");
+  return `${p(d.getUTCMonth()+1)}/${p(d.getUTCDate())} ${p(d.getUTCHours())}:${p(d.getUTCMinutes())}`;};
+const mercY=lat=>Math.log(Math.tan(Math.PI/4+lat*Math.PI/360));
+
+let gl,obs,base,TL=[],cur=0,playing=null;
+let texTop,texMap,progCloud,progBlock,progMap,idxBuf,nIdx=0;
+let bmp=[],cpu=null;                       // フレームの画像と、CPU 側の現フレーム
+let st={vex:12,fc:true,shape:1,bsize:4};
+let cam={az:0.0,el:0.58,dist:1.24,tx:0,ty:0},drag=null,need=true;
+let GEO={};                                 // 箱の寸法と緯度経度の対応
+
+/* ======================================================= シェーダ */
+const V_CLOUD=`#version 300 es
+precision highp float;
+uniform sampler2D uTop;
+uniform mat4 uMVP;
+uniform vec2 uN;            // 格子の数 (nx, ny)
+uniform vec4 uBox;          // lon0, lat0, dlon, dlat
+uniform vec3 uGeo;          // sx, sy, zscale
+uniform vec2 uMy;           // my0, (my1-my0)
+out vec2 vUv; out float vH; out float vM;
+void main(){
+  float i=mod(float(gl_VertexID), uN.x);
+  float j=floor(float(gl_VertexID)/uN.x);
+  float s=i/(uN.x-1.0), t=j/(uN.y-1.0);
+  vUv=vec2(s, 1.0-t);
+  vec4 c=texture(uTop, vUv);
+  vH=c.r; vM=c.a;
+  float lat=uBox.y+t*uBox.w;
+  float my=log(tan(0.78539816+lat*0.0087266463));
+  float v=(my-uMy.x)/uMy.y;
+  gl_Position=uMVP*vec4((s-0.5)*uGeo.x, (v-0.5)*uGeo.y, c.r*uGeo.z, 1.0);
+}`;
+
+const F_CLOUD=`#version 300 es
+precision highp float;
+uniform sampler2D uTop;
+uniform vec2 uTexel;
+uniform float uRelief;
+in vec2 vUv; in float vH; in float vM;
+out vec4 o;
+vec3 ramp(float t){
+  t=clamp(t,0.0,1.0);
+  const int N=6; float ps[6]; vec3 cs[6];
+  ps[0]=0.00; cs[0]=vec3(0.620,0.659,0.710);
+  ps[1]=0.21; cs[1]=vec3(0.949,0.961,0.969);
+  ps[2]=0.42; cs[2]=vec3(0.980,0.882,0.439);
+  ps[3]=0.63; cs[3]=vec3(0.949,0.600,0.247);
+  ps[4]=0.83; cs[4]=vec3(0.851,0.251,0.212);
+  ps[5]=1.00; cs[5]=vec3(0.659,0.106,0.361);
+  vec3 c=cs[5];
+  for(int k=1;k<N;k++){ if(t<=ps[k]){
+    c=mix(cs[k-1],cs[k],(t-ps[k-1])/max(ps[k]-ps[k-1],1e-6)); break; } }
+  return c;
+}
+void main(){
+  if(vM<0.75) discard;                     // 晴天と欠測は描かない
+  float hl=texture(uTop,vUv-vec2(uTexel.x,0.0)).r;
+  float hr=texture(uTop,vUv+vec2(uTexel.x,0.0)).r;
+  float hd=texture(uTop,vUv+vec2(0.0,uTexel.y)).r;
+  float hu=texture(uTop,vUv-vec2(0.0,uTexel.y)).r;
+  vec3 n=normalize(vec3(-(hr-hl)*uRelief, -(hu-hd)*uRelief, 1.0));
+  float lam=clamp(dot(n,normalize(vec3(-0.40,-0.38,0.83))),0.0,1.0);
+  vec4 c=texture(uTop,vUv);
+  vec3 col = ramp(vH);
+  o=vec4(col*(0.46+0.76*lam), 1.0);
+}`;
+
+/* 雲粒を立方体にする。頂点は gl_VertexID から作るので、こちらも
+   バッファは要らない。1 セル = 36 頂点（6 面 x 2 三角形）。
+   高さは箱の横幅と同じ刻みに丸めてあるので、ちゃんと立方体が積まれる。 */
+const V_BLOCK=`#version 300 es
+precision highp float;
+uniform sampler2D uTop;
+uniform mat4 uMVP;
+uniform vec2 uN;
+uniform vec4 uBox;
+uniform vec3 uGeo;
+uniform vec2 uMy;
+uniform float uB, uCellsX, uStep;
+out vec3 vN; out float vH; out vec4 vC;
+const vec3 C[24]=vec3[24](
+  vec3(0,0,1),vec3(1,0,1),vec3(1,1,1),vec3(0,1,1),        // 上
+  vec3(0,0,0),vec3(0,1,0),vec3(1,1,0),vec3(1,0,0),        // 下
+  vec3(1,0,0),vec3(1,1,0),vec3(1,1,1),vec3(1,0,1),        // +x
+  vec3(0,0,0),vec3(0,0,1),vec3(0,1,1),vec3(0,1,0),        // -x
+  vec3(0,1,0),vec3(0,1,1),vec3(1,1,1),vec3(1,1,0),        // +y
+  vec3(0,0,0),vec3(1,0,0),vec3(1,0,1),vec3(0,0,1));       // -y
+const vec3 NRM[6]=vec3[6](vec3(0,0,1),vec3(0,0,-1),vec3(1,0,0),
+                          vec3(-1,0,0),vec3(0,1,0),vec3(0,-1,0));
+float latV(float lat){
+  float my=log(tan(0.78539816+lat*0.0087266463));
+  return (my-uMy.x)/uMy.y;
+}
+void main(){
+  int vid=gl_VertexID;
+  int cell=vid/36, k=vid-cell*36;
+  int f=k/6, v=k-f*6;
+  int ci=(v==0)?0:(v==1)?1:(v==2)?2:(v==3)?0:(v==4)?2:3;
+  vec3 c=C[f*4+ci];
+  float cx=mod(float(cell),uCellsX), cy=floor(float(cell)/uCellsX);
+
+  ivec2 px=ivec2(int(cx*uB+uB*0.5), int(uN.y-1.0-(cy*uB+uB*0.5)));
+  px=clamp(px,ivec2(0),ivec2(int(uN.x)-1,int(uN.y)-1));
+  vec4 d=texelFetch(uTop,px,0);
+  if(d.a<0.75||d.r<0.004){ gl_Position=vec4(0.0,0.0,2.0,1.0); return; }  // 雲でなければ潰す
+
+  float h=floor(d.r/uStep+0.999)*uStep;      // 高さを段に丸める
+  float s0=cx*uB/(uN.x-1.0), s1=min((cx+1.0)*uB,uN.x-1.0)/(uN.x-1.0);
+  float t0=cy*uB/(uN.y-1.0), t1=min((cy+1.0)*uB,uN.y-1.0)/(uN.y-1.0);
+  float s=mix(s0,s1,c.x), t=mix(t0,t1,c.y);
+  float lat=uBox.y+t*uBox.w;
+  float z=(h-uStep*(1.0-c.z))*uGeo.z;
+
+  vN=NRM[f]; vH=h; vC=d;
+  gl_Position=uMVP*vec4((s-0.5)*uGeo.x,(latV(lat)-0.5)*uGeo.y,z,1.0);
+}`;
+
+const F_BLOCK=`#version 300 es
+precision highp float;
+in vec3 vN; in float vH; in vec4 vC;
+out vec4 o;
+vec3 ramp(float t){
+  t=clamp(t,0.0,1.0);
+  const int N=6; float ps[6]; vec3 cs[6];
+  ps[0]=0.00; cs[0]=vec3(0.620,0.659,0.710);
+  ps[1]=0.21; cs[1]=vec3(0.949,0.961,0.969);
+  ps[2]=0.42; cs[2]=vec3(0.980,0.882,0.439);
+  ps[3]=0.63; cs[3]=vec3(0.949,0.600,0.247);
+  ps[4]=0.83; cs[4]=vec3(0.851,0.251,0.212);
+  ps[5]=1.00; cs[5]=vec3(0.659,0.106,0.361);
+  vec3 c=cs[5];
+  for(int k=1;k<N;k++){ if(t<=ps[k]){
+    c=mix(cs[k-1],cs[k],(t-ps[k-1])/max(ps[k]-ps[k-1],1e-6)); break; } }
+  return c;
+}
+void main(){
+  vec3 col = ramp(vH);
+  /* 面ごとに明るさを変えるだけ。角がはっきり立つ。 */
+  float lam=clamp(dot(vN,normalize(vec3(-0.42,-0.36,0.83))),0.0,1.0);
+  o=vec4(col*(0.42+0.78*lam),1.0);
+}`;
+
+const V_MAP=`#version 300 es
+precision highp float;
+in vec2 aP; in vec2 aT; uniform mat4 uMVP; out vec2 vT;
+void main(){ vT=aT; gl_Position=uMVP*vec4(aP,0.0,1.0); }`;
+const F_MAP=`#version 300 es
+precision highp float;
+uniform sampler2D uMap; in vec2 vT; out vec4 o;
+void main(){ vec3 c=texture(uMap,vT).rgb; o=vec4(c*0.82,1.0); }`;
+
+function sh(t,src){const s=gl.createShader(t);gl.shaderSource(s,src);gl.compileShader(s);
+  if(!gl.getShaderParameter(s,gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+  return s;}
+function prog(v,f){const p=gl.createProgram();
+  gl.attachShader(p,sh(gl.VERTEX_SHADER,v));gl.attachShader(p,sh(gl.FRAGMENT_SHADER,f));
+  gl.linkProgram(p);
+  if(!gl.getProgramParameter(p,gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  return p;}
+
+/* ======================================================= 行列 */
+function mul(a,b){const o=new Float32Array(16);
+  for(let i=0;i<4;i++)for(let j=0;j<4;j++){let s=0;
+    for(let k=0;k<4;k++)s+=a[k*4+j]*b[i*4+k]; o[i*4+j]=s;} return o;}
+function persp(fy,as,n,f){const t=1/Math.tan(fy/2);
+  return new Float32Array([t/as,0,0,0, 0,t,0,0, 0,0,(f+n)/(n-f),-1, 0,0,2*f*n/(n-f),0]);}
+function lookAt(e,c,u){
+  const z=nrm(sub(e,c)), x=nrm(cross(u,z)), y=cross(z,x);
+  return new Float32Array([x[0],y[0],z[0],0, x[1],y[1],z[1],0, x[2],y[2],z[2],0,
+    -dot(x,e),-dot(y,e),-dot(z,e),1]);}
+const sub=(a,b)=>[a[0]-b[0],a[1]-b[1],a[2]-b[2]];
+const dot=(a,b)=>a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
+const cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];
+const nrm=a=>{const l=Math.hypot(...a)||1;return [a[0]/l,a[1]/l,a[2]/l];};
+
+function camEye(){
+  const d=cam.dist;
+  return [cam.tx+d*Math.cos(cam.el)*Math.sin(cam.az),
+          cam.ty-d*Math.cos(cam.el)*Math.cos(cam.az),
+          d*Math.sin(cam.el)];
+}
+function mvp(){
+  const cv=$("gl");
+  return mul(persp(0.80, cv.width/cv.height, 0.02, 24),
+             lookAt(camEye(),[cam.tx,cam.ty,0],[0,0,1]));
+}
+
+/* ======================================================= 読み込み */
+/* 実況は焼き込みではなく、開いたときに AWS から直接読む。
+   data/ に残っているのは地図タイルだけ。焼き直しは要らない。 */
+const DOMAIN={lon0:122,lon1:148,lat0:24,lat1:46}, NX=521, NY=441, FLTOP=480;
+const NFRAME=12;                     // さかのぼる枠数。10分刻みなので 2 時間ぶん
+let PROF=null, pend=[];
+
+/* bz2 の解凍は Worker にやらせる。1 枚 1〜1.5 秒あるので、
+   本体でやると回しているあいだカメラが固まる。 */
+const W=new Worker("bz2worker.js");
+const wq=new Map(); let wid=0;
+W.onmessage=e=>{ const r=wq.get(e.data.id); if(!r) return; wq.delete(e.data.id);
+  e.data.err ? r.rej(new Error(e.data.err)) : r.res(new Uint8Array(e.data.ab)); };
+const unzip=(u8)=>new Promise((res,rej)=>{
+  const id=++wid; wq.set(id,{res,rej});
+  const ab=u8.buffer.slice(u8.byteOffset,u8.byteOffset+u8.byteLength);
+  W.postMessage({id,buf:ab},[ab]); });
+
+async function loadAll(){
+  obs={lon:[DOMAIN.lon0,DOMAIN.lon1], lat:[DOMAIN.lat0,DOMAIN.lat1],
+       dims:{nx:NX,ny:NY}, flTop:FLTOP, frames:[], forecast:[]};
+  const {slot}=latestSlot();
+  for(let k=NFRAME-1;k>=0;k--){
+    const t=new Date(slot.getTime()-k*600000);
+    obs.frames.push({time:t.toISOString().slice(0,16)+"Z", slot:t, jp:1});
+  }
+  /* 気温プロファイルは枠ごとに変わらないので 1 回だけ取る */
+  PROF=await fetchProfiles(slot,DOMAIN);
+  try{ base=await (await fetch(`${BASE}/basemap.json`)).json(); }catch(e){ base=null; }
+}
+
+function buildTL(){
+  TL=obs.frames.map(f=>({k:"obs",t:f.time,f}));
+  TL.sort((a,b)=>tms(a.t)-tms(b.t));
+  bmp=new Array(TL.length).fill(null); pend=new Array(TL.length).fill(null);
+  $("tl").max=Math.max(0,TL.length-1);
+  drawTicks();
+}
+
+/* 1 枚ぶんを AWS から組み立てる。同じ枠を二重に取りに行かないよう、
+   走っている約束を覚えておいて使い回す。 */
+async function getFrame(i){
+  if(i<0||i>=TL.length) return null;
+  if(bmp[i]) return bmp[i];
+  if(pend[i]) return pend[i];
+  const f=TL[i].f;
+  pend[i]=(async()=>{
+    try{
+      const {rgba}=await buildFrame(f.slot,f.jp,PROF,DOMAIN,NX,NY,FLTOP,unzip);
+      bmp[i]=new ImageData(rgba,NX,NY);
+    }catch(e){ console.warn(TL[i].t,e.message); bmp[i]=null; }
+    return bmp[i];
+  })();
+  return pend[i];
+}
+
+function upload(i){
+  const b=bmp[i]; if(!b) return;
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D,texTop);
+  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,false);
+  gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL,false);
+  gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA8,gl.RGBA,gl.UNSIGNED_BYTE,b);
+  /* 組み立てた段階で ImageData なので、カーソル読み取り用はそのまま使える。 */
+  cpu=b;
+  need=true;
+}
+
+/* 地理院タイルを 1 枚の画像に貼り合わせる（同じ配信元なので canvas が汚れない） */
+async function buildMap(){
+  if(!base) return;
+  const n=base.x[1]-base.x[0]+1, m=base.y[1]-base.y[0]+1, S=base.tileSize;
+  const c=document.createElement("canvas"); c.width=n*S; c.height=m*S;
+  const x=c.getContext("2d");
+  x.fillStyle="#223"; x.fillRect(0,0,c.width,c.height);
+  await Promise.all([].concat(...Array.from({length:n},(_,a)=>
+    Array.from({length:m},(_,b)=>new Promise(res=>{
+      const im=new Image();
+      im.onload=()=>{x.drawImage(im,a*S,b*S);res();};
+      im.onerror=()=>res();
+      im.src=`${BASE}/`+(base.url||"tiles/{z}/{x}/{y}."+base.ext)
+        .replace("{z}",base.zoom).replace("{x}",base.x[0]+a).replace("{y}",base.y[0]+b);
+    })))));
+  texMap=gl.createTexture();
+  gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D,texMap);
+  gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA8,gl.RGBA,gl.UNSIGNED_BYTE,c);
+  gl.generateMipmap(gl.TEXTURE_2D);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR_MIPMAP_LINEAR);
+  gl.activeTexture(gl.TEXTURE0);
+  need=true;
+}
+
+/* ======================================================= 初期化 */
+function initGL(){
+  const cv=$("gl");
+  gl=cv.getContext("webgl2",{antialias:true,alpha:false});
+  if(!gl) throw new Error("WebGL2 が使えません");
+
+  const [lon0,lon1]=obs.lon,[lat0,lat1]=obs.lat;
+  const my0=mercY(lat0), my1=mercY(lat1);
+  const sx=(lon1-lon0)*Math.PI/180;
+  GEO={lon0,lon1,lat0,lat1,my0,my1,sx,sy:my1-my0,
+       nx:obs.dims.nx,ny:obs.dims.ny,flTop:obs.flTop||480};
+
+  progCloud=prog(V_CLOUD,F_CLOUD);
+  progBlock=prog(V_BLOCK,F_BLOCK);
+  progMap=prog(V_MAP,F_MAP);
+
+  /* 雲のメッシュ。頂点座標は gl_VertexID から作るので、要るのは索引だけ。 */
+  const {nx,ny}=GEO, idx=new Uint32Array((nx-1)*(ny-1)*6);
+  let p=0;
+  for(let j=0;j<ny-1;j++) for(let i=0;i<nx-1;i++){
+    const a=j*nx+i, b=a+1, c=a+nx, d=c+1;
+    idx[p++]=a; idx[p++]=c; idx[p++]=b; idx[p++]=b; idx[p++]=c; idx[p++]=d;
+  }
+  nIdx=p;
+  idxBuf=gl.createBuffer();
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,idxBuf);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,idx,gl.STATIC_DRAW);
+
+  texTop=gl.createTexture();
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D,texTop);
+  for(const q of [gl.TEXTURE_WRAP_S,gl.TEXTURE_WRAP_T])
+    gl.texParameteri(gl.TEXTURE_2D,q,gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
+
+  /* 地図の板。箱のふちと、タイル画像の中での位置を対応させる。 */
+  if(base){
+    const n=2**base.zoom;
+    const tx=l=>(((l+180)/360*n)-base.x[0])/(base.x[1]+1-base.x[0]);
+    const ty=la=>((0.5-mercY(la)/(2*Math.PI))*n-base.y[0])/(base.y[1]+1-base.y[0]);
+    const X=GEO.sx/GEO.sx/2, Y=(GEO.sy/GEO.sx)/2;        // ±0.5, ±aspect/2
+    const P=new Float32Array([-X,-Y, X,-Y, X,Y, -X,-Y, X,Y, -X,Y]);
+    const T=new Float32Array([tx(lon0),ty(lat0), tx(lon1),ty(lat0), tx(lon1),ty(lat1),
+                              tx(lon0),ty(lat0), tx(lon1),ty(lat1), tx(lon0),ty(lat1)]);
+    const vao=gl.createVertexArray(); gl.bindVertexArray(vao);
+    const bp=gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER,bp);
+    gl.bufferData(gl.ARRAY_BUFFER,P,gl.STATIC_DRAW);
+    const la=gl.getAttribLocation(progMap,"aP");
+    gl.enableVertexAttribArray(la); gl.vertexAttribPointer(la,2,gl.FLOAT,false,0,0);
+    const bt=gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER,bt);
+    gl.bufferData(gl.ARRAY_BUFFER,T,gl.STATIC_DRAW);
+    const lt=gl.getAttribLocation(progMap,"aT");
+    gl.enableVertexAttribArray(lt); gl.vertexAttribPointer(lt,2,gl.FLOAT,false,0,0);
+    gl.bindVertexArray(null);
+    GEO.mapVao=vao;
+  }
+
+  gl.enable(gl.DEPTH_TEST);
+  gl.clearColor(0.027,0.043,0.071,1);
+  resize();
+  /* 縦長の画面だと横の画角が狭くて箱がはみ出る。最初の距離を画面比で決める。
+     ここを決め打ちにすると携帯で端が切れる。 */
+  const as0=cv.clientWidth/Math.max(cv.clientHeight,1);
+  cam.dist=Math.min(4.6,Math.max(1.05,1.183/Math.max(as0,0.25)*1.10));
+}
+
+function resize(){
+  const cv=$("gl"), r=Math.min(devicePixelRatio||1,2);
+  const w=Math.round(cv.clientWidth*r), h=Math.round(cv.clientHeight*r);
+  if(cv.width!==w||cv.height!==h){ cv.width=w; cv.height=h; need=true; }
+}
+
+/* ======================================================= 描画 */
+function draw(){
+  resize();
+  if(!need){ requestAnimationFrame(draw); return; }
+  need=false;
+  const cv=$("gl");
+  gl.viewport(0,0,cv.width,cv.height);
+  gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+  const M=mvp();
+
+  if(texMap&&GEO.mapVao){
+    gl.useProgram(progMap);
+    gl.uniformMatrix4fv(gl.getUniformLocation(progMap,"uMVP"),false,M);
+    gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D,texMap);
+    gl.uniform1i(gl.getUniformLocation(progMap,"uMap"),1);
+    gl.bindVertexArray(GEO.mapVao);
+    gl.drawArrays(gl.TRIANGLES,0,6);
+    gl.bindVertexArray(null);
+  }
+
+  if(cpu){
+    const blk=st.shape===1;
+    const P=blk?progBlock:progCloud, u=n=>gl.getUniformLocation(P,n);
+    gl.useProgram(P);
+    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D,texTop);
+    gl.uniform1i(u("uTop"),0);
+    gl.uniformMatrix4fv(u("uMVP"),false,M);
+    gl.uniform2f(u("uN"),GEO.nx,GEO.ny);
+    gl.uniform4f(u("uBox"),GEO.lon0,GEO.lat0,GEO.lon1-GEO.lon0,GEO.lat1-GEO.lat0);
+    gl.uniform3f(u("uGeo"),1.0,GEO.sy/GEO.sx,zScale());
+    gl.uniform2f(u("uMy"),GEO.my0,GEO.my1-GEO.my0);
+    if(blk){
+      const B=st.bsize;
+      const cx=Math.ceil((GEO.nx-1)/B), cy=Math.ceil((GEO.ny-1)/B);
+      gl.uniform1f(u("uB"),B);
+      gl.uniform1f(u("uCellsX"),cx);
+      /* 横の 1 ブロックと同じ見た目の高さになる刻み = ちゃんと立方体になる */
+      gl.uniform1f(u("uStep"),Math.max(0.012,(B/(GEO.nx-1))/zScale()));
+      gl.drawArrays(gl.TRIANGLES,0,cx*cy*36);
+    } else {
+      gl.uniform2f(u("uTexel"),1/GEO.nx,1/GEO.ny);
+      gl.uniform1f(u("uRelief"),Math.max(28.0, GEO.nx*zScale()*1.6));
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,idxBuf);
+      gl.drawElements(gl.TRIANGLES,nIdx,gl.UNSIGNED_INT,0);
+    }
+  }
+  requestAnimationFrame(draw);
+}
+/* FL480 を箱の幅の何割にするか。1× が実スケール。 */
+function zScale(){
+  return (GEO.flTop*100*FT_KM)/R_EARTH/GEO.sx*st.vex;
+}
+
+/* ======================================================= 時間軸 */
+function setCur(i,noScrub){
+  cur=Math.max(0,Math.min(TL.length-1,i|0));
+  if(!noScrub) $("tl").value=cur;
+  const e=TL[cur];
+  const fc=e.k==="fc";
+  $("whenT").textContent=jst(e.t)+" JST";
+  $("badge").textContent=fc?"予想":"実況";
+  $("badge").className=fc?"fc":"";
+  const mins=Math.round((Date.now()-tms(e.t))/60000);
+  const top=e.f.topMaxFL!=null?`　最高雲頂 FL${e.f.topMaxFL}`:"";
+  const cf=e.f.cloudFrac!=null?`　雲 ${Math.round(e.f.cloudFrac*100)}%`:"";
+  $("sub").textContent=fc
+    ? `GFS +${e.f.fhour}h（${obs.forecastFrom||"GFS"}）${top}${cf}`
+    : `ひまわり9号 B13　${mins<=0?"最新":mins+"分前"}${top}${cf}`;
+  getFrame(cur).then(b=>{ if(b&&cur===(TL.indexOf(e))) upload(cur); });
+  for(let k=1;k<=3;k++){ getFrame(cur+k); getFrame(cur-k); }
+}
+
+/* シェーダの ramp() の折れ目と同じ位置。片方だけ直すとズレるので対にしてある。 */
+const LEG=[[0.00,"FL000"],[0.21,"FL100"],[0.42,"FL200"],
+           [0.63,"FL300"],[0.83,"FL400"],[1.00,"FL480"]];
+function buildLeg(){
+  $("legtick").innerHTML=LEG.map(([t])=>`<i style="left:${(t*100).toFixed(1)}%"></i>`).join("");
+  $("legtx").innerHTML=LEG.map(([t,s])=>
+    `<span style="left:${(t*100).toFixed(1)}%">${s}</span>`).join("");
+}
+
+function drawTicks(){
+  const box=$("ticks");
+  [...box.querySelectorAll("i")].forEach(n=>n.remove());
+  if(TL.length<2) return;
+  const t0=tms(TL[0].t), t1=tms(TL[TL.length-1].t), span=t1-t0||1;
+  const seen=new Set();
+  TL.forEach((e,i)=>{
+    const d=new Date(tms(e.t)+324e5);
+    const key=d.getUTCHours();
+    if(d.getUTCMinutes()>=30||seen.has(key)) return;
+    seen.add(key);
+    const el=document.createElement("i");
+    el.textContent=String(key).padStart(2,"0")+"時";
+    el.style.left=(100*(tms(e.t)-t0)/span)+"%";
+    box.appendChild(el);
+  });
+  const now=Date.now();
+  if(now>t0&&now<t1){
+    $("nowline").style.display="block";
+    $("nowline").style.left=(100*(now-t0)/span)+"%";
+  }
+}
+
+function togglePlay(){
+  if(playing){ clearInterval(playing); playing=null; $("play").textContent="▶"; return; }
+  $("play").textContent="■";
+  playing=setInterval(()=>setCur(cur+1>=TL.length?0:cur+1),420);
+}
+
+/* ======================================================= 操作 */
+function bindUI(){
+  const cv=$("gl");
+  /* 指を 2 本置いたらピンチで拡大縮小、同時に 2 本の中点で平行移動。
+     1 本だけなら今までどおり回転。携帯はホイールが無いのでこれが唯一の拡大手段。 */
+  const PTS=new Map();
+  let pinch=null;
+  const clampDist=d=>Math.max(0.42,Math.min(5.0,d));
+  function beginDrag(x,y,b){
+    drag={x,y,b,az:cam.az,el:cam.el,tx:cam.tx,ty:cam.ty};
+  }
+  function beginPinch(){
+    const [a,b]=[...PTS.values()];
+    pinch={d:Math.max(Math.hypot(a.x-b.x,a.y-b.y),1),
+           mx:(a.x+b.x)/2, my:(a.y+b.y)/2,
+           dist:cam.dist, tx:cam.tx, ty:cam.ty};
+    drag=null;
+  }
+  cv.addEventListener("pointerdown",e=>{
+    cv.setPointerCapture(e.pointerId);
+    PTS.set(e.pointerId,{x:e.clientX,y:e.clientY});
+    cv.classList.add("drag");
+    $("read").style.display="none";
+    if(PTS.size>=2) beginPinch(); else beginDrag(e.clientX,e.clientY,e.button);
+  });
+  function endPt(e){
+    PTS.delete(e.pointerId);
+    pinch=null;
+    if(PTS.size===1){
+      /* 1 本離しても残った指で回転が続くよう、そこを起点に取り直す */
+      const [a]=[...PTS.values()]; beginDrag(a.x,a.y,0);
+    } else if(PTS.size===0){
+      drag=null; cv.classList.remove("drag");
+    }
+  }
+  cv.addEventListener("pointerup",endPt);
+  cv.addEventListener("pointercancel",endPt);
+  cv.addEventListener("pointerleave",e=>{
+    $("read").style.display="none";
+    if(e.pointerType!=="mouse") endPt(e);
+  });
+  cv.addEventListener("pointermove",e=>{
+    if(PTS.has(e.pointerId)) PTS.set(e.pointerId,{x:e.clientX,y:e.clientY});
+
+    if(pinch && PTS.size>=2){
+      const [a,b]=[...PTS.values()];
+      const d=Math.hypot(a.x-b.x,a.y-b.y);
+      if(d>8) cam.dist=clampDist(pinch.dist*pinch.d/d);
+      const mx=(a.x+b.x)/2, my=(a.y+b.y)/2;
+      cam.tx=pinch.tx-((mx-pinch.mx)/cv.clientWidth)*cam.dist;
+      cam.ty=pinch.ty+((my-pinch.my)/cv.clientHeight)*cam.dist;
+      need=true; return;
+    }
+    if(drag){
+      const dx=(e.clientX-drag.x)/cv.clientWidth, dy=(e.clientY-drag.y)/cv.clientHeight;
+      if(drag.b===2||e.shiftKey){ cam.tx=drag.tx-dx*cam.dist; cam.ty=drag.ty+dy*cam.dist; }
+      else { cam.az=drag.az+dx*3.0; cam.el=Math.max(0.06,Math.min(1.52,drag.el+dy*2.2)); }
+      need=true;
+    } else if(e.pointerType==="mouse") pick(e);
+  });
+  /* 携帯はダブルタップでも寄れるようにしておく */
+  let lastTap=0;
+  cv.addEventListener("pointerup",e=>{
+    if(e.pointerType==="mouse") return;
+    const t=performance.now();
+    if(t-lastTap<300){ cam.dist=clampDist(cam.dist*0.62); need=true; lastTap=0; }
+    else lastTap=t;
+  });
+  cv.addEventListener("contextmenu",e=>e.preventDefault());
+  cv.addEventListener("wheel",e=>{
+    e.preventDefault();
+    cam.dist=Math.max(0.42,Math.min(5.0,cam.dist*(1+Math.sign(e.deltaY)*0.11)));
+    need=true;},{passive:false});
+
+  $("tl").addEventListener("input",e=>setCur(+e.target.value,true));
+  $("play").addEventListener("click",togglePlay);
+  $("gear").addEventListener("click",()=>{
+    const bare=document.body.classList.toggle("bare");
+    $("gear").textContent=bare?"⚙":"✕";
+    try{ localStorage.setItem("kumo.bare",bare?"1":"0"); }catch(e){}
+  });
+  /* 携帯は画面が狭くてパネルが景色にかぶるので、既定でたたむ */
+  let bare0=false;
+  try{ const v=localStorage.getItem("kumo.bare");
+       bare0 = v===null ? innerWidth<=640 : v==="1"; }catch(e){ bare0=innerWidth<=640; }
+  if(bare0){ document.body.classList.add("bare"); $("gear").textContent="⚙"; }
+  $("segShape").addEventListener("click",e=>{
+    const b=e.target.closest("button"); if(!b) return;
+    [...e.currentTarget.children].forEach(x=>x.classList.toggle("on",x===b));
+    st.shape=+b.dataset.v;
+    $("bsRow").style.display=st.shape===1?"flex":"none";
+    need=true; });
+  $("bsize").addEventListener("input",e=>{
+    st.bsize=+e.target.value; $("bsizeV").textContent=st.bsize; need=true; });
+  $("vex").addEventListener("input",e=>{
+    st.vex=+e.target.value; $("vexV").textContent=st.vex+"×"; need=true; });
+  addEventListener("keydown",e=>{
+    if(e.key===" "){e.preventDefault();togglePlay();}
+    else if(e.key==="ArrowLeft") setCur(cur-1);
+    else if(e.key==="ArrowRight") setCur(cur+1);
+    else return;
+  });
+  addEventListener("resize",()=>{need=true;drawTicks();});
+}
+
+/* カーソルの下の雲頂を読む。高さ場に対して CPU でレイを進めるだけ。 */
+function pick(e){
+  if(!cpu) return;
+  const cv=$("gl"), r=cv.getBoundingClientRect();
+  const ndc=[(e.clientX-r.left)/r.width*2-1, 1-(e.clientY-r.top)/r.height*2];
+  const eye=camEye(), fwd=nrm(sub([cam.tx,cam.ty,0],eye));
+  const right=nrm(cross(fwd,[0,0,1])), up=cross(right,fwd);
+  const th=Math.tan(0.40), as=cv.width/cv.height;
+  const dir=nrm([fwd[0]+right[0]*ndc[0]*th*as+up[0]*ndc[1]*th,
+                 fwd[1]+right[1]*ndc[0]*th*as+up[1]*ndc[1]*th,
+                 fwd[2]+right[2]*ndc[0]*th*as+up[2]*ndc[1]*th]);
+  const asp=GEO.sy/GEO.sx, zs=zScale();
+  let hit=null;
+  for(let k=0;k<280;k++){
+    const t=0.4+k*(cam.dist*2.4/280);
+    const P=[eye[0]+dir[0]*t, eye[1]+dir[1]*t, eye[2]+dir[2]*t];
+    if(P[0]<-0.5||P[0]>0.5||P[1]<-asp/2||P[1]>asp/2) continue;
+    const s=P[0]+0.5, v=P[1]/asp+0.5;
+    const my=GEO.my0+v*(GEO.my1-GEO.my0);
+    const lat=(Math.atan(Math.exp(my))*2-Math.PI/2)*180/Math.PI;
+    const tt=(lat-GEO.lat0)/(GEO.lat1-GEO.lat0);
+    if(tt<0||tt>1) continue;
+    const px=Math.round(s*(cpu.width-1));
+    const py=Math.round((1-tt)*(cpu.height-1));
+    const o=(py*cpu.width+px)*4;
+    if(cpu.data[o+3]<192) continue;
+    const h=cpu.data[o]/255;
+    if(P[2]<=h*zs){ hit={lat,lon:GEO.lon0+s*(GEO.lon1-GEO.lon0),fl:h*GEO.flTop}; break; }
+  }
+  const rd=$("read");
+  if(!hit){ rd.style.display="none"; return; }
+  rd.style.display="block";
+  rd.style.left=(e.clientX+14)+"px"; rd.style.top=(e.clientY+14)+"px";
+  rd.textContent=`雲頂 FL${Math.round(hit.fl/5)*5}　`
+    +`${hit.lat.toFixed(1)}N ${hit.lon.toFixed(1)}E`;
+}
+
+/* ======================================================= 起動 */
+(async()=>{
+  try{
+    await loadAll();
+    if(!obs.frames.length&&!obs.forecast.length)
+      throw new Error("ひまわりのデータが取れませんでした。");
+    initGL();
+    buildTL();
+    bindUI();
+    buildLeg();
+    await getFrame(TL.length-1);
+    let k=TL.length-1;
+    for(let i=TL.length-1;i>=0;i--) if(TL[i].k==="obs"){k=i;break;}
+    setCur(k);
+    buildMap();
+    $("msg").remove();
+    draw();
+    setInterval(drawTicks,60000);
+  }catch(err){
+    $("msg").textContent="読み込みに失敗しました\n\n"+err.message;
+    console.error(err);
+  }
+})();
+</script>
+</body>
+</html>
