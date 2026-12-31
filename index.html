@@ -42,14 +42,31 @@ body.bare #ctl,body.bare #cred{display:none}
 .rowc span{font-size:10.5px;color:var(--dim);width:36px;text-align:right}
 label.ck{display:flex;align-items:center;gap:7px;font-size:11.5px;margin-top:9px;
   cursor:pointer}
-#ctl select{width:100%;background:#16202e;color:#dbe6f2;border:1px solid #2d3f55;
-  border-radius:6px;padding:5px 7px;font:inherit;margin-top:4px}
+#fbjp{position:fixed;inset:0;z-index:20;display:flex;flex-direction:column;
+  background:rgba(4,9,16,.72);backdrop-filter:blur(2px)}
+/* 白を抜いたときは下の立体を素通しにする。紙が残っていると雲と比べられない。 */
+#fbjp.keyed{background:none;backdrop-filter:none;pointer-events:none}
+#fbjp.keyed #fbjpBar,#fbjp.keyed #fbjpWrap{pointer-events:auto}
+#fbjp.keyed #fbjpImg{background:none}
+#fbjp[hidden]{display:none}
+#fbjpBar{display:flex;align-items:center;gap:10px;padding:8px 12px;white-space:nowrap;
+  background:rgba(10,18,28,.95);border-bottom:1px solid var(--line);
+  font-size:11.5px;color:var(--dim);flex:none}
+#fbjpBar .sp{flex:1}
+#fbjpBar label{display:flex;align-items:center;gap:6px}
+#fbjpBar input[type=range]{width:96px;accent-color:var(--accent)}
+#fbjpBar button{background:#16202e;color:var(--fg);border:1px solid #2d3f55;
+  border-radius:6px;width:30px;height:26px;font-size:13px;cursor:pointer}
+#fbjpWrap{flex:1;overflow:hidden;position:relative;touch-action:none;cursor:grab}
+#fbjpWrap.drag{cursor:grabbing}
+#fbjpImg{position:absolute;left:0;top:0;transform-origin:0 0;
+  background:#fff;user-select:none;-webkit-user-drag:none}
 #isaWarn{position:fixed;left:50%;transform:translateX(-50%);bottom:148px;z-index:7;
   background:rgba(120,60,20,.92);color:#ffd9a8;font-size:11px;padding:5px 11px;
   border-radius:999px;pointer-events:none}
 #bld{position:fixed;right:7px;bottom:3px;z-index:3;font-size:9px;
   color:#44536a;pointer-events:none;font-variant-numeric:tabular-nums}
-#satNote,#rainNote,#windNote{font-size:10.5px;color:#8fa6bd;margin-top:4px;min-height:14px}
+#satNote,#rainNote{font-size:10.5px;color:#8fa6bd;margin-top:4px;min-height:14px}
 label.ck input{accent-color:var(--accent)}
 
 /* ---- 下: 時間軸 ---- */
@@ -122,9 +139,7 @@ label.ck input{accent-color:var(--accent)}
   <div id="satNote"></div>
   <label class="ck"><input type="checkbox" id="rainOn">降水ナウキャスト</label>
   <div id="rainNote"></div>
-  <p class="lab">風</p>
-  <select id="windLv"></select>
-  <div id="windNote"></div>
+  <label class="ck"><input type="checkbox" id="fbOn">国内悪天予想図（FBJP）</label>
 </div>
 
 <div class="panel" id="leg">
@@ -144,10 +159,28 @@ label.ck input{accent-color:var(--accent)}
 
 <div id="read"></div>
 <div class="panel" id="cred">雲頂: ひまわり9号 AHI B13 / NOAA Open Data<br>
-  気温・風: GFS (Open-Meteo)　降水: 気象庁ナウキャスト<br>
+  気温: GFS (Open-Meteo)　降水: 気象庁ナウキャスト<br>
+  悪天図: 気象庁 国内悪天予想図（FBJP）<br>
   地図: 地理院タイル（国土地理院）</div>
 <div id="msg">読み込み中…</div>
 <div id="bld"></div>
+
+<!-- FBJP。気象庁がログイン不要で出している国内悪天予想図をそのまま重ねる。
+     地面に貼らないのは、ランベルト図法でうちのメルカトルと合わないのと、
+     中身がジェット軸 FL380 や CAT 300/380 のように上空のものだから。
+     細い線を傾いた地面に貼ると潰れて読めない。平らな窓なら記号も数字もそのまま読める。 -->
+<div id="fbjp" hidden>
+  <div id="fbjpBar">
+    <span id="fbjpT">読み込み中…</span>
+    <span class="sp"></span>
+    <label><input type="checkbox" id="fbjpK">白を抜く</label>
+    <label>濃さ<input type="range" id="fbjpA" min="25" max="100" step="5" value="100"></label>
+    <button id="fbjpTop" title="立体を真上から見る">⊥</button>
+    <button id="fbjpFit" title="全体を表示">⤢</button>
+    <button id="fbjpX" title="閉じる">✕</button>
+  </div>
+  <div id="fbjpWrap"><img id="fbjpImg" alt="国内悪天予想図 FBJP" draggable="false"></div>
+</div>
 
 <script type="module">
 import { latestSlot } from "./hsd.js";
@@ -155,7 +188,6 @@ import { fetchProfiles, buildFrame, isaProfiles, profileOk } from "./live.js";
 import { buildGround, pickProduct, PRODUCT } from "./ground.js";
 import { sunElevation } from "./rgb.js";
 import { fetchTimes, nearest, buildTiles } from "./nowcast.js";
-import { LEVELS, BANDS, bandOf, fetchWind, pickHour, streamlines } from "./wind.js";
 const $=i=>document.getElementById(i);
 /* 配信用に組み直したときは index.html の隣に data/ が来るので、
    build_site.py が window.WX_BASE を差し込んで上書きする。 */
@@ -171,10 +203,6 @@ let gl,obs,base,TL=[],cur=0,playing=null;
 let texTop,texMap,texSat,progBlock,progMap,progSat,progLine,progPt;
 let satFor=-1, satBusy=false;      // いま texSat に載っている枠と、取得中かどうか
 let texNow, nowFor=-1, nowBusy=false;
-let WIND=null, windBusy=false, windHour=-1;
-const windCache=new Map();   // 層ごとに1回だけ取る
-let windBand=[];        // 風速の段ごとの {vao, n}
-let windTip=null;       // 流線の先端（向きを示す点）
 let coast=null;
 let bmp=[],cpu=null;                       // フレームの画像と、CPU 側の現フレーム
 /* ブロックは格子ひとつにつき1個。選べるようにしていたが、
@@ -202,7 +230,7 @@ function watchSpeed(){
   }
   ftLast=t;
 }
-let st={vex:12,coast:true,sat:false,alpha:100,rain:false,wind:0};
+let st={vex:12,coast:true,sat:false,alpha:100,rain:false};
 let cam={az:0.0,el:0.58,dist:1.24,tx:0,ty:0},drag=null,need=true;
 let GEO={};                                 // 箱の寸法と緯度経度の対応
 
@@ -372,7 +400,7 @@ function mvp(){
    data/ に残っているのは地図タイルだけ。焼き直しは要らない。 */
 /* どの版を見ているかを画面の隅に出す。ブラウザに古いファイルが残っていると
    「読み込み中…」のまま止まって見え、原因の切り分けに時間を食ったため。 */
-const BUILD="1231-1801";
+const BUILD="0101-0226";
 const DOMAIN={lon0:122,lon1:148,lat0:24,lat1:46}, NX=521, NY=441, FLTOP=480;
 const NFRAME=12;                     // さかのぼる枠数。10分刻みなので 2 時間ぶん
 let PROF=null, pend=[];
@@ -522,86 +550,140 @@ async function loadRain(i){
   nowBusy=false;
 }
 
-/* 風。1 層 220KB。層を変えたときと、枠を動かしたときに取り直す。 */
-async function loadWind(i){
-  if(!st.wind||windBusy||!TL[i]) return;
-  const lv=LEVELS.find(l=>l.hPa===st.wind);
-  const when=new Date(tms(TL[i].t));
-  let set=windCache.get(st.wind);
-  if(!set){
-    windBusy=true;
-    $("windNote").textContent=`FL${lv.fl}（${lv.hPa}hPa）を取得中…`;
-    try{
-      set=await fetchWind(st.wind,DOMAIN);
-      windCache.set(st.wind,set);
-    }catch(e){
-      $("windNote").textContent=`風を取得できませんでした（${e.message}）`;
-      console.warn(e); windBusy=false; return;
-    }
-    windBusy=false;
-    if(st.wind!==lv.hPa) return;        // 待っている間に層を変えられた
+/* ---------------------------------------------------- FBJP（国内悪天予想図） */
+/* 出どころ: 気象庁 航空気象情報。6 時間ごとに差し替わるので、時間でキャッシュを割る。 */
+const FBJP_URL="https://www.data.jma.go.jp/airinfo/data/pict/fbjp/fbjp.png";
+let fbLoaded=false, fbView={z:1,x:0,y:0};
+
+function bindFbjp(){
+  const box=$("fbjp"), wrap=$("fbjpWrap"), img=$("fbjpImg");
+  $("fbOn").addEventListener("change",e=>{
+    box.hidden=!e.target.checked;
+    if(e.target.checked){ loadFbjp();
+      requestAnimationFrame(()=>{ if(!restoreFbjp()) fitFbjp(); }); } });
+  $("fbjpX").addEventListener("click",()=>{ box.hidden=true; $("fbOn").checked=false; });
+  $("fbjpFit").addEventListener("click",fitFbjp);
+  /* 図は平面なので、立体を真上から見ないと重ならない。
+     斜めのままだと、どう動かしても形が合わない。 */
+  $("fbjpTop").addEventListener("click",()=>{
+    cam.az=0; cam.el=Math.PI/2-0.001; need=true; });
+  $("fbjpA").addEventListener("input",e=>{ img.style.opacity=e.target.value/100; });
+  $("fbjpK").addEventListener("change",e=>{
+    box.classList.toggle("keyed",e.target.checked);
+    if(img.dataset.solid) img.src=e.target.checked?img.dataset.keyed:img.dataset.solid; });
+  addEventListener("resize",()=>{ if(!box.hidden) fitFbjp(); });
+
+  /* 拡げて読めないと意味がないので、つまみ拡大と引きずりを入れる。 */
+  const pts=new Map(); let base=null;
+  let saveT=0;
+  const apply=()=>{
+    img.style.transform=`translate(${fbView.x}px,${fbView.y}px) scale(${fbView.z})`;
+    /* 合わせ直すのが毎回だと使わなくなるので、位置をおぼえておく。 */
+    clearTimeout(saveT); saveT=setTimeout(()=>{
+      try{ localStorage.setItem("wx3d.fbjp",JSON.stringify(
+        {...fbView, w:innerWidth, h:innerHeight})); }catch(e){} },400);
+  };
+  wrap.addEventListener("pointerdown",e=>{
+    wrap.setPointerCapture(e.pointerId);
+    pts.set(e.pointerId,[e.clientX,e.clientY]);
+    wrap.classList.add("drag"); base=null; });
+  wrap.addEventListener("pointermove",e=>{
+    if(!pts.has(e.pointerId)) return;
+    const prev=pts.get(e.pointerId); pts.set(e.pointerId,[e.clientX,e.clientY]);
+    if(pts.size===1){
+      fbView.x+=e.clientX-prev[0]; fbView.y+=e.clientY-prev[1]; apply();
+    }else if(pts.size===2){
+      const [a,b]=[...pts.values()];
+      const d=Math.hypot(a[0]-b[0],a[1]-b[1]);
+      const cx=(a[0]+b[0])/2, cy=(a[1]+b[1])/2;
+      if(base){
+        const k=d/base.d, r=wrap.getBoundingClientRect();
+        zoomAt(cx-r.left, cy-r.top, k);
+        fbView.x+=cx-base.cx; fbView.y+=cy-base.cy;
+        apply();
+      }
+      base={d,cx,cy};
+    }});
+  const up=e=>{ pts.delete(e.pointerId); base=null;
+    if(!pts.size) wrap.classList.remove("drag"); };
+  wrap.addEventListener("pointerup",up);
+  wrap.addEventListener("pointercancel",up);
+  wrap.addEventListener("wheel",e=>{
+    e.preventDefault();
+    const r=wrap.getBoundingClientRect();
+    zoomAt(e.clientX-r.left, e.clientY-r.top, Math.exp(-e.deltaY*0.0016));
+    apply(); },{passive:false});
+
+  function zoomAt(px,py,k){
+    const z=Math.min(8,Math.max(0.15,fbView.z*k)); k=z/fbView.z;
+    fbView.x=px-(px-fbView.x)*k; fbView.y=py-(py-fbView.y)*k; fbView.z=z;
   }
-  /* 流線は時刻が変わったときだけ組み直す。 */
-  const h=pickHour(set,when);
-  if(WIND&&WIND.hPa===st.wind&&windHour===h) return;
-  windHour=h; WIND=set.hours[h];
-  buildWind(WIND);
-  $("windNote").textContent=
-    `FL${WIND.flMean.toFixed(0)}（${WIND.hPa}hPa）　最大 ${WIND.maxKt.toFixed(0)} kt`;
-  need=true;
+  box._apply=apply;
 }
 
-/* 流線を組む。区間ごとに風速の段へ振り分けて、段ごとに1本のバッファにする。
-   線シェーダの色は uniform ひとつなので、色を変えるには描き分けるしかない。
-   風が変わったときだけ作ればよく、毎フレームの作り直しは要らない。 */
-function buildWind(W){
-  for(const b of windBand) if(b.vao) gl.deleteVertexArray(b.vao);
-  const lines=streamlines(W,DOMAIN);
-  const seg=BANDS.map(()=>[]), tip=[];
-  for(const ln of lines){
-    for(let i=0;i<ln.pts.length-1;i++)
-      ribbon(toPlane(ln.pts[i][0],ln.pts[i][1]),
-             toPlane(ln.pts[i+1][0],ln.pts[i+1][1]),
-             seg[bandOf(ln.kt[i])]);
-    const t=toPlane(ln.tip[0],ln.tip[1]); tip.push(t[0],t[1]);
-  }
-  windBand=seg.map(a=>({vao:a.length?lineVao(new Float32Array(a)):null,n:a.length/5}));
-  windTip=tip.length?{vao:ptVao(new Float32Array(tip)),n:tip.length/2}:null;
+/** おぼえた合わせ位置を戻す。画面の大きさが変わっていたら使わない。 */
+function restoreFbjp(){
+  try{
+    const o=JSON.parse(localStorage.getItem("wx3d.fbjp")||"null");
+    if(!o||o.w!==innerWidth||o.h!==innerHeight) return false;
+    fbView={z:o.z,x:o.x,y:o.y}; $("fbjp")._apply(); return true;
+  }catch(e){ return false; }
 }
 
-function drawWind(M){
-  if(!WIND||!windBand.length) return;
-  const cv2=$("gl"), L=(p,n)=>gl.getUniformLocation(p,n);
-  const z=(WIND.flMean/GEO.flTop)*zScale();
-  gl.useProgram(progLine);
-  gl.uniformMatrix4fv(L(progLine,"uMVP"),false,M);
-  gl.uniform2f(L(progLine,"uVP"),cv2.width,cv2.height);
-  gl.uniform1f(L(progLine,"uZ"),z);
-  /* 海岸線と違って深度は見る。見ないと風がいつも手前に出てしまい、
-     雲頂とジェットのどちらが上なのかが読めなくなる。それが見たいものなので、
-     背の高い Cb に隠れるならそれが正しい。 */
-  gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);
-  for(let k=0;k<BANDS.length;k++){
-    const b=windBand[k]; if(!b.vao) continue;
-    const c=BANDS[k].col;
-    /* 強い風ほど太く。ジェットの芯が自然に浮き上がる。
-       下の雲を隠さないよう、全体には細めで薄めにしてある。 */
-    gl.uniform1f(L(progLine,"uW"),0.7+k*0.32);
-    gl.uniform4f(L(progLine,"uCol"),c[0],c[1],c[2],0.55+k*0.08);
-    gl.bindVertexArray(b.vao);
-    gl.drawArrays(gl.TRIANGLES,0,b.n);
+function fitFbjp(){
+  const wrap=$("fbjpWrap"), img=$("fbjpImg");
+  if(!img.naturalWidth) return;
+  const r=wrap.getBoundingClientRect();
+  const z=Math.min(r.width/img.naturalWidth, r.height/img.naturalHeight);
+  fbView={z, x:(r.width-img.naturalWidth*z)/2, y:(r.height-img.naturalHeight*z)/2};
+  $("fbjp")._apply();
+}
+
+/* 紙の白を透明にする。暗いほど濃く残すので、線と文字だけが浮いて、
+   下の雲と位置を見比べられる。黒い海岸線は暗い背景に沈むが、
+   知りたいのは緑のジェット軸や赤の CAT で、海岸線は立体側にすでにある。 */
+async function keyWhite(img){
+  await img.decode().catch(()=>{});
+  const w=img.naturalWidth, h=img.naturalHeight;
+  if(!w) return;
+  const cv=document.createElement("canvas"); cv.width=w; cv.height=h;
+  const cx=cv.getContext("2d",{willReadFrequently:false});
+  cx.drawImage(img,0,0);
+  const d=cx.getImageData(0,0,w,h), p=d.data;
+  for(let i=0;i<p.length;i+=4){
+    const mn=Math.min(p[i],p[i+1],p[i+2]);
+    p[i+3]=255-mn;                       // 白 -> 透明、濃い線 -> そのまま
+    /* 暗い背景に埋もれないよう、残った線を少し明るくする。 */
+    const k=1.35;
+    p[i]=Math.min(255,p[i]*k); p[i+1]=Math.min(255,p[i+1]*k); p[i+2]=Math.min(255,p[i+2]*k);
   }
-  if(windTip){
-    gl.useProgram(progPt);
-    gl.uniformMatrix4fv(L(progPt,"uMVP"),false,M);
-    gl.uniform1f(L(progPt,"uZ"),z);
-    gl.uniform1f(L(progPt,"uSize"),2.4);
-    gl.uniform4f(L(progPt,"uCol"),1.0,1.0,1.0,0.95);
-    gl.bindVertexArray(windTip.vao);
-    gl.drawArrays(gl.POINTS,0,windTip.n);
+  cx.putImageData(d,0,0);
+  cv.toBlob(b=>{ img.dataset.keyed=URL.createObjectURL(b);
+    if($("fbjpK").checked) img.src=img.dataset.keyed; });
+}
+
+async function loadFbjp(){
+  if(fbLoaded) return;
+  fbLoaded=true;
+  const img=$("fbjpImg");
+  try{
+    /* 6 時間ごとの更新なので、その刻みでキャッシュを割る。 */
+    const r=await fetch(`${FBJP_URL}?t=${Math.floor(Date.now()/216e5)}`,
+                        {signal:AbortSignal.timeout(30000)});
+    if(!r.ok) throw new Error(`HTTP ${r.status}`);
+    const lm=r.headers.get("last-modified");
+    const blob=await r.blob();
+    img.dataset.solid=URL.createObjectURL(blob);
+    img.onload=fitFbjp;
+    img.src=img.dataset.solid;
+    keyWhite(img);
+    $("fbjpT").textContent="FBJP"
+      +(lm?`　${new Date(lm).toLocaleString("ja-JP",{month:"2-digit",day:"2-digit",
+            hour:"2-digit",minute:"2-digit"})}`:"");
+  }catch(e){
+    fbLoaded=false;
+    $("fbjpT").textContent=`取得できませんでした（${e.message}）`;
   }
-  gl.bindVertexArray(null);
-  gl.disable(gl.BLEND);
 }
 
 function upload(i){
@@ -885,7 +967,6 @@ function draw(){
     gl.bindVertexArray(null);
     gl.disable(gl.BLEND); gl.enable(gl.DEPTH_TEST);
   }
-  if(st.wind) drawWind(M);
   requestAnimationFrame(draw);
 }
 /* FL480 を箱の幅の何割にするか。1× が実スケール。 */
@@ -911,7 +992,6 @@ function setCur(i,noScrub){
   getFrame(cur).then(b=>{ if(b&&cur===(TL.indexOf(e))) upload(cur); });
   loadSat(cur);
   loadRain(cur);
-  loadWind(cur);
   for(let k=1;k<=3;k++){ getFrame(cur+k); getFrame(cur-k); }
 }
 
@@ -1043,12 +1123,7 @@ function bindUI(){
     st.vex=+e.target.value; $("vexV").textContent=st.vex+"×"; need=true; });
   $("alpha").addEventListener("input",e=>{
     st.alpha=+e.target.value; $("alphaV").textContent=st.alpha+"%"; need=true; });
-  $("windLv").innerHTML='<option value="0">出さない</option>'
-    +LEVELS.map(l=>`<option value="${l.hPa}">FL${l.fl}（${l.hPa}hPa）</option>`).join("");
-  $("windLv").addEventListener("change",e=>{
-    st.wind=+e.target.value; need=true;
-    if(st.wind){ windHour=-1; loadWind(cur); }
-    else { WIND=null; windBand=[]; $("windNote").textContent=""; } });
+  bindFbjp();
   $("rainOn").addEventListener("change",e=>{
     st.rain=e.target.checked; need=true;
     if(st.rain) loadRain(cur); else $("rainNote").textContent=""; });
