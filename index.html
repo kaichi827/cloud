@@ -66,7 +66,9 @@ label.ck{display:flex;align-items:center;gap:7px;font-size:11.5px;margin-top:9px
   border-radius:999px;pointer-events:none}
 #bld{position:fixed;right:7px;bottom:3px;z-index:3;font-size:9px;
   color:#44536a;pointer-events:none;font-variant-numeric:tabular-nums}
-#satNote,#rainNote{font-size:10.5px;color:#8fa6bd;margin-top:4px;min-height:14px}
+#ctl .lnk{background:none;border:0;color:var(--accent);font:inherit;font-size:11px;
+  padding:4px 0;cursor:pointer;text-decoration:underline}
+#satNote,#rainNote,#fbNote{font-size:10.5px;color:#8fa6bd;margin-top:4px;min-height:14px}
 label.ck input{accent-color:var(--accent)}
 
 /* ---- 下: 時間軸 ---- */
@@ -139,7 +141,9 @@ label.ck input{accent-color:var(--accent)}
   <div id="satNote"></div>
   <label class="ck"><input type="checkbox" id="rainOn">降水ナウキャスト</label>
   <div id="rainNote"></div>
-  <label class="ck"><input type="checkbox" id="fbOn">国内悪天予想図（FBJP）</label>
+  <label class="ck"><input type="checkbox" id="fbOn">悪天予想図を地面に重ねる</label>
+  <div id="fbNote"></div>
+  <button id="fbOpen" class="lnk">図をそのまま開く</button>
 </div>
 
 <div class="panel" id="leg">
@@ -188,6 +192,7 @@ import { fetchProfiles, buildFrame, isaProfiles, profileOk } from "./live.js";
 import { buildGround, pickProduct, PRODUCT } from "./ground.js";
 import { sunElevation } from "./rgb.js";
 import { fetchTimes, nearest, buildTiles } from "./nowcast.js";
+import { fetchChart, drape } from "./fbjp.js";
 const $=i=>document.getElementById(i);
 /* 配信用に組み直したときは index.html の隣に data/ が来るので、
    build_site.py が window.WX_BASE を差し込んで上書きする。 */
@@ -203,6 +208,7 @@ let gl,obs,base,TL=[],cur=0,playing=null;
 let texTop,texMap,texSat,progBlock,progMap,progSat,progLine,progPt;
 let satFor=-1, satBusy=false;      // いま texSat に載っている枠と、取得中かどうか
 let texNow, nowFor=-1, nowBusy=false;
+let texFb, fbBusy=false, fbAt=null;   // 地面に貼る悪天予想図
 let coast=null;
 let bmp=[],cpu=null;                       // フレームの画像と、CPU 側の現フレーム
 /* ブロックは格子ひとつにつき1個。選べるようにしていたが、
@@ -230,7 +236,7 @@ function watchSpeed(){
   }
   ftLast=t;
 }
-let st={vex:12,coast:true,sat:false,alpha:100,rain:false};
+let st={vex:12,coast:true,sat:false,alpha:100,rain:false,fb:false};
 let cam={az:0.0,el:0.58,dist:1.24,tx:0,ty:0},drag=null,need=true;
 let GEO={};                                 // 箱の寸法と緯度経度の対応
 
@@ -400,7 +406,7 @@ function mvp(){
    data/ に残っているのは地図タイルだけ。焼き直しは要らない。 */
 /* どの版を見ているかを画面の隅に出す。ブラウザに古いファイルが残っていると
    「読み込み中…」のまま止まって見え、原因の切り分けに時間を食ったため。 */
-const BUILD="0101-0226";
+const BUILD="0101-0241";
 const DOMAIN={lon0:122,lon1:148,lat0:24,lat1:46}, NX=521, NY=441, FLTOP=480;
 const NFRAME=12;                     // さかのぼる枠数。10分刻みなので 2 時間ぶん
 let PROF=null, pend=[];
@@ -550,6 +556,35 @@ async function loadRain(i){
   nowBusy=false;
 }
 
+/* 地面に貼るほう。図法を合わせて焼き直してからテクスチャにする。 */
+async function loadFbGround(){
+  if(texFb||fbBusy) return;
+  fbBusy=true; $("fbNote").textContent="悪天予想図を取得中…";
+  try{
+    const {bmp,blob,at}=await fetchChart();
+    fbAt=at;
+    const img=drape(bmp,DOMAIN);
+    texFb=gl.createTexture();
+    gl.activeTexture(gl.TEXTURE4); gl.bindTexture(gl.TEXTURE_2D,texFb);
+    gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,img);
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
+    gl.activeTexture(gl.TEXTURE0);
+    $("fbNote").textContent="FBJP"+(at?`　${at.toLocaleString("ja-JP",
+      {month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit"})} 更新`:"");
+    /* 窓のほうでも同じ画像を使い回す。二度取りに行かない。 */
+    const w=$("fbjpImg");
+    if(!w.dataset.solid){ w.dataset.solid=URL.createObjectURL(blob); w.src=w.dataset.solid;
+      w.onload=fitFbjp; keyWhite(w); fbLoaded=true;
+      $("fbjpT").textContent="FBJP"+(at?`　${at.toLocaleString("ja-JP",
+        {month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit"})}`:""); }
+    need=true;
+  }catch(e){ $("fbNote").textContent=`取得できませんでした（${e.message}）`; }
+  fbBusy=false;
+}
+
 /* ---------------------------------------------------- FBJP（国内悪天予想図） */
 /* 出どころ: 気象庁 航空気象情報。6 時間ごとに差し替わるので、時間でキャッシュを割る。 */
 const FBJP_URL="https://www.data.jma.go.jp/airinfo/data/pict/fbjp/fbjp.png";
@@ -557,11 +592,7 @@ let fbLoaded=false, fbView={z:1,x:0,y:0};
 
 function bindFbjp(){
   const box=$("fbjp"), wrap=$("fbjpWrap"), img=$("fbjpImg");
-  $("fbOn").addEventListener("change",e=>{
-    box.hidden=!e.target.checked;
-    if(e.target.checked){ loadFbjp();
-      requestAnimationFrame(()=>{ if(!restoreFbjp()) fitFbjp(); }); } });
-  $("fbjpX").addEventListener("click",()=>{ box.hidden=true; $("fbOn").checked=false; });
+  $("fbjpX").addEventListener("click",()=>{ box.hidden=true; });
   $("fbjpFit").addEventListener("click",fitFbjp);
   /* 図は平面なので、立体を真上から見ないと重ならない。
      斜めのままだと、どう動かしても形が合わない。 */
@@ -967,6 +998,21 @@ function draw(){
     gl.bindVertexArray(null);
     gl.disable(gl.BLEND); gl.enable(gl.DEPTH_TEST);
   }
+  if(st.fb&&texFb&&GEO.satVao){
+    gl.useProgram(progSat);
+    gl.uniformMatrix4fv(gl.getUniformLocation(progSat,"uMVP"),false,M);
+    gl.activeTexture(gl.TEXTURE4); gl.bindTexture(gl.TEXTURE_2D,texFb);
+    gl.uniform1i(gl.getUniformLocation(progSat,"uMap"),4);
+    /* 雲より後に、深度を切って描く。地面に置くと雲に隠れてジェット軸が見えない。
+       平面の位置はそのままなので、地理的な場所はずれない。 */
+    gl.disable(gl.DEPTH_TEST);
+    gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);
+    gl.bindVertexArray(GEO.satVao);
+    gl.drawArrays(gl.TRIANGLES,0,6);
+    gl.bindVertexArray(null);
+    gl.disable(gl.BLEND); gl.enable(gl.DEPTH_TEST); gl.activeTexture(gl.TEXTURE0);
+  }
+
   requestAnimationFrame(draw);
 }
 /* FL480 を箱の幅の何割にするか。1× が実スケール。 */
@@ -1124,6 +1170,11 @@ function bindUI(){
   $("alpha").addEventListener("input",e=>{
     st.alpha=+e.target.value; $("alphaV").textContent=st.alpha+"%"; need=true; });
   bindFbjp();
+  $("fbOn").addEventListener("change",e=>{
+    st.fb=e.target.checked; need=true; if(st.fb) loadFbGround(); });
+  $("fbOpen").addEventListener("click",()=>{
+    $("fbjp").hidden=false; loadFbjp();
+    requestAnimationFrame(()=>{ if(!restoreFbjp()) fitFbjp(); }); });
   $("rainOn").addEventListener("change",e=>{
     st.rain=e.target.checked; need=true;
     if(st.rain) loadRain(cur); else $("rainNote").textContent=""; });
