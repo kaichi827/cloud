@@ -120,6 +120,9 @@ label.ck input{accent-color:var(--accent)}
   <p class="lab">高さの強調</p>
   <div class="rowc"><input type="range" id="vex" min="2" max="60" step="1" value="12">
     <span id="vexV">12×</span></div>
+  <p class="lab">雲の濃さ</p>
+  <div class="rowc"><input type="range" id="alpha" min="0" max="100" step="5" value="100">
+    <span id="alphaV">100%</span></div>
   <label class="ck"><input type="checkbox" id="satOn">地面に衛星画像</label>
   <div id="satNote"></div>
 </div>
@@ -161,11 +164,11 @@ const jst=s=>{const d=new Date(tms(s)+324e5),p=n=>String(n).padStart(2,"0");
 const mercY=lat=>Math.log(Math.tan(Math.PI/4+lat*Math.PI/360));
 
 let gl,obs,base,TL=[],cur=0,playing=null;
-let texTop,texMap,texSat,progCloud,progBlock,progMap,progSat,progLine,idxBuf,nIdx=0;
+let texTop,texMap,texSat,progCloud,progBlock,progMap,progSat,progLine,progPt,idxBuf,nIdx=0;
 let satFor=-1, satBusy=false;      // いま texSat に載っている枠と、取得中かどうか
 let coast=null;
 let bmp=[],cpu=null;                       // フレームの画像と、CPU 側の現フレーム
-let st={vex:12,fc:true,shape:1,bsize:4,coast:true,sat:false};
+let st={vex:12,fc:true,shape:1,bsize:4,coast:true,sat:false,alpha:100};
 let cam={az:0.0,el:0.58,dist:1.24,tx:0,ty:0},drag=null,need=true;
 let GEO={};                                 // 箱の寸法と緯度経度の対応
 
@@ -197,6 +200,7 @@ precision highp float;
 uniform sampler2D uTop;
 uniform vec2 uTexel;
 uniform float uRelief;
+uniform float uAlpha;
 in vec2 vUv; in float vH; in float vM;
 out vec4 o;
 vec3 ramp(float t){
@@ -223,7 +227,7 @@ void main(){
   float lam=clamp(dot(n,normalize(vec3(-0.40,-0.38,0.83))),0.0,1.0);
   vec4 c=texture(uTop,vUv);
   vec3 col = ramp(vH);
-  o=vec4(col*(0.46+0.76*lam), 1.0);
+  o=vec4(col*(0.46+0.76*lam), uAlpha);
 }`;
 
 /* 雲粒を立方体にする。頂点は gl_VertexID から作るので、こちらも
@@ -278,6 +282,7 @@ void main(){
 
 const F_BLOCK=`#version 300 es
 precision highp float;
+uniform float uAlpha;
 in vec3 vN; in float vH; in vec4 vC;
 out vec4 o;
 vec3 ramp(float t){
@@ -298,10 +303,26 @@ void main(){
   vec3 col = ramp(vH);
   /* 面ごとに明るさを変えるだけ。角がはっきり立つ。 */
   float lam=clamp(dot(vN,normalize(vec3(-0.42,-0.36,0.83))),0.0,1.0);
-  o=vec4(col*(0.42+0.78*lam),1.0);
+  o=vec4(col*(0.42+0.78*lam),uAlpha);
 }`;
 
+/* 海岸線。gl.LINES の線幅はほとんどの環境で 1px に固定されていて太くできない。
+   区間ごとに四角形を作り、画面上での太さを頂点シェーダで出す。
+   斜めから見ても太さが変わらない。 */
 const V_LINE=`#version 300 es
+precision highp float;
+in vec2 aP;        // この頂点の位置
+in vec2 aD;        // 区間のもう一方の端
+in float aS;       // どちら側へ寄せるか (+1 / -1)
+uniform mat4 uMVP; uniform vec2 uVP; uniform float uW;
+void main(){
+  vec4 p0=uMVP*vec4(aP,0.0,1.0), p1=uMVP*vec4(aD,0.0,1.0);
+  vec2 d=(p1.xy/p1.w - p0.xy/p0.w)*uVP;
+  vec2 n=(length(d)<1e-6) ? vec2(0.0) : normalize(vec2(-d.y,d.x));
+  gl_Position=p0+vec4(n*aS*uW*2.0/uVP*p0.w,0.0,0.0);
+}`;
+/* 空港の点。こちらは gl_PointSize が効く。 */
+const V_PT=`#version 300 es
 precision highp float;
 in vec2 aP; uniform mat4 uMVP; uniform float uSize;
 void main(){ gl_Position=uMVP*vec4(aP,0.0,1.0); gl_PointSize=uSize; }`;
@@ -309,6 +330,15 @@ const F_LINE=`#version 300 es
 precision highp float;
 uniform vec4 uCol; out vec4 o;
 void main(){ o=uCol; }`;
+
+/* gl.POINTS は四角く出る。円の外を捨てて丸にする。 */
+const F_PT=`#version 300 es
+precision highp float;
+uniform vec4 uCol; out vec4 o;
+void main(){
+  if(length(gl_PointCoord-0.5)>0.5) discard;
+  o=uCol;
+}`;
 
 const V_MAP=`#version 300 es
 precision highp float;
@@ -496,29 +526,44 @@ function toPlane(lon,lat){
 
 /* 海岸線と空港。雲が多いと地図が完全に隠れて、どこを見ているのか
    分からなくなる。深度を見ずに最後に描いて、常に雲の上に出す。 */
+/* 区間 1 本を四角形（三角形 2 枚）にほどく。aD は常に「反対側の端」。
+   b 側の頂点は向きが逆になるぶん、寄せる符号も裏返している。 */
+function ribbon(a,b,out){
+  out.push(a[0],a[1],b[0],b[1],-1,  a[0],a[1],b[0],b[1],+1,  b[0],b[1],a[0],a[1],+1,
+           b[0],b[1],a[0],a[1],+1,  a[0],a[1],b[0],b[1],+1,  b[0],b[1],a[0],a[1],-1);
+}
 function lineVao(arr){
   const vao=gl.createVertexArray(); gl.bindVertexArray(vao);
-  const b=gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER,b);
+  const bf=gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER,bf);
   gl.bufferData(gl.ARRAY_BUFFER,arr,gl.STATIC_DRAW);
-  const l=gl.getAttribLocation(progLine,"aP");
+  const S=5*4;
+  for(const [n,sz,off] of [["aP",2,0],["aD",2,8],["aS",1,16]]){
+    const l=gl.getAttribLocation(progLine,n);
+    gl.enableVertexAttribArray(l); gl.vertexAttribPointer(l,sz,gl.FLOAT,false,S,off);
+  }
+  gl.bindVertexArray(null); return vao;
+}
+function ptVao(arr){
+  const vao=gl.createVertexArray(); gl.bindVertexArray(vao);
+  const bf=gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER,bf);
+  gl.bufferData(gl.ARRAY_BUFFER,arr,gl.STATIC_DRAW);
+  const l=gl.getAttribLocation(progPt,"aP");
   gl.enableVertexAttribArray(l); gl.vertexAttribPointer(l,2,gl.FLOAT,false,0,0);
   gl.bindVertexArray(null); return vao;
 }
 function buildCoast(){
   if(!coast) return;
-  progLine=prog(V_LINE,F_LINE);
+  progLine=prog(V_LINE,F_LINE); progPt=prog(V_PT,F_PT);
   const seg=[];
   for(const ln of coast.lines)
-    for(let i=0;i<ln.length-1;i++){
-      const a=toPlane(ln[i][0],ln[i][1]), b=toPlane(ln[i+1][0],ln[i+1][1]);
-      seg.push(a[0],a[1],b[0],b[1]);
-    }
-  GEO.coastN=seg.length/2;
+    for(let i=0;i<ln.length-1;i++)
+      ribbon(toPlane(ln[i][0],ln[i][1]), toPlane(ln[i+1][0],ln[i+1][1]), seg);
+  GEO.coastN=seg.length/5;
   GEO.coastVao=lineVao(new Float32Array(seg));
   const ap=[];
   for(const a of coast.airports){ const q=toPlane(a.lon,a.lat); ap.push(q[0],q[1]); }
   GEO.apN=ap.length/2;
-  GEO.apVao=lineVao(new Float32Array(ap));
+  GEO.apVao=ptVao(new Float32Array(ap));
 }
 
 /* ======================================================= 初期化 */
@@ -652,6 +697,14 @@ function draw(){
     gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D,texTop);
     gl.uniform1i(u("uTop"),0);
     gl.uniformMatrix4fv(u("uMVP"),false,M);
+    gl.uniform1f(u("uAlpha"),st.alpha/100);
+    /* 半透明にすると、ブロック同士の前後が崩れる。深度を書かないことで
+       「ひとかたまりのガラス」として見せる。地面と海岸線は先に描いてあるので
+       そちらは正しく透ける。 */
+    if(st.alpha<100){
+      gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);
+      gl.depthMask(false);
+    }
     gl.uniform2f(u("uN"),GEO.nx,GEO.ny);
     gl.uniform4f(u("uBox"),GEO.lon0,GEO.lat0,GEO.lon1-GEO.lon0,GEO.lat1-GEO.lat0);
     gl.uniform3f(u("uGeo"),1.0,GEO.sy/GEO.sx,zScale());
@@ -670,19 +723,34 @@ function draw(){
       gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,idxBuf);
       gl.drawElements(gl.TRIANGLES,nIdx,gl.UNSIGNED_INT,0);
     }
+    if(st.alpha<100){ gl.depthMask(true); gl.disable(gl.BLEND); }
   }
   if(st.coast&&progLine&&GEO.coastVao){
     gl.useProgram(progLine);
     gl.uniformMatrix4fv(gl.getUniformLocation(progLine,"uMVP"),false,M);
     gl.disable(gl.DEPTH_TEST);
     gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);
-    gl.uniform1f(gl.getUniformLocation(progLine,"uSize"),1.0);
-    gl.uniform4f(gl.getUniformLocation(progLine,"uCol"),0.32,0.93,1.0,0.80);
+    const cv2=$("gl");
+    gl.uniform2f(gl.getUniformLocation(progLine,"uVP"),cv2.width,cv2.height);
+    /* まず濃い縁取りを少し太く、その上に明るい線を重ねる。
+       明るい雲の上でも暗い海の上でも、どちらでも輪郭が消えない。 */
     gl.bindVertexArray(GEO.coastVao);
-    gl.drawArrays(gl.LINES,0,GEO.coastN);
-    gl.uniform1f(gl.getUniformLocation(progLine,"uSize"),6.0);
-    gl.uniform4f(gl.getUniformLocation(progLine,"uCol"),1.0,0.84,0.22,0.95);
+    gl.uniform1f(gl.getUniformLocation(progLine,"uW"),2.6);
+    gl.uniform4f(gl.getUniformLocation(progLine,"uCol"),0.02,0.09,0.16,0.85);
+    gl.drawArrays(gl.TRIANGLES,0,GEO.coastN);
+    gl.uniform1f(gl.getUniformLocation(progLine,"uW"),1.1);
+    gl.uniform4f(gl.getUniformLocation(progLine,"uCol"),0.25,1.0,0.95,1.0);
+    gl.drawArrays(gl.TRIANGLES,0,GEO.coastN);
+    gl.bindVertexArray(null);
+
+    gl.useProgram(progPt);
+    gl.uniformMatrix4fv(gl.getUniformLocation(progPt,"uMVP"),false,M);
     gl.bindVertexArray(GEO.apVao);
+    gl.uniform1f(gl.getUniformLocation(progPt,"uSize"),9.0);
+    gl.uniform4f(gl.getUniformLocation(progPt,"uCol"),0.02,0.09,0.16,0.9);
+    gl.drawArrays(gl.POINTS,0,GEO.apN);
+    gl.uniform1f(gl.getUniformLocation(progPt,"uSize"),5.5);
+    gl.uniform4f(gl.getUniformLocation(progPt,"uCol"),1.0,0.86,0.2,1.0);
     gl.drawArrays(gl.POINTS,0,GEO.apN);
     gl.bindVertexArray(null);
     gl.disable(gl.BLEND); gl.enable(gl.DEPTH_TEST);
@@ -848,6 +916,8 @@ function bindUI(){
     st.bsize=+e.target.value; $("bsizeV").textContent=st.bsize; need=true; });
   $("vex").addEventListener("input",e=>{
     st.vex=+e.target.value; $("vexV").textContent=st.vex+"×"; need=true; });
+  $("alpha").addEventListener("input",e=>{
+    st.alpha=+e.target.value; $("alphaV").textContent=st.alpha+"%"; need=true; });
   $("satOn").addEventListener("change",e=>{
     st.sat=e.target.checked; need=true;
     if(st.sat) loadSat(cur); else $("satNote").textContent=""; });
