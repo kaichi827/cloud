@@ -22,7 +22,11 @@ export const LEVELS = [
 const NX = 21, NY = 18;
 const KMH_KT = 0.539957;
 
-export async function fetchWind(hPa, when, box) {
+/* 1 つの層につき 1 回だけ取って、全時刻ぶんを持っておく。
+ * 枠ごとに取り直すと、タイムラインを再生しただけで数秒のうちに 12 回叩いて
+ * Open-Meteo の回数制限に当たる。GFS はもともと 1 時間刻みなので、
+ * 10 分刻みで取り直しても中身は変わらない。 */
+export async function fetchWind(hPa, box) {
   const lons = [], lats = [];
   for (let j = 0; j < NY; j++) for (let i = 0; i < NX; i++) {
     lons.push((box.lon0 + (box.lon1 - box.lon0) * i / (NX - 1)).toFixed(2));
@@ -35,32 +39,46 @@ export async function fetchWind(hPa, when, box) {
     + `&hourly=${v.join(",")}&models=gfs_global&timeformat=unixtime`
     + "&past_hours=6&forecast_hours=3&timezone=UTC";
   const r = await fetch(u);
-  if (!r.ok) throw new Error(`Open-Meteo HTTP ${r.status}`);
-  const js = await r.json();
-
-  const want = when.getTime() / 1000, ts = js[0].hourly.time;
-  let h = 0;
-  for (let k = 1; k < ts.length; k++)
-    if (Math.abs(ts[k] - want) < Math.abs(ts[h] - want)) h = k;
-
-  const n = NX * NY;
-  const U = new Float32Array(n), V = new Float32Array(n), S = new Float32Array(n);
-  let zs = 0, smax = 0;
-  for (let k = 0; k < n; k++) {
-    const H = js[k].hourly;
-    const sp = H[`wind_speed_${hPa}hPa`][h];          // km/h
-    const di = H[`wind_direction_${hPa}hPa`][h];      // 風が吹いてくる方位[度]
-    const rad = di * Math.PI / 180;
-    /* 気象の風向は「吹いてくる方角」。進む向きは逆。 */
-    U[k] = -sp * Math.sin(rad);                       // 東向き km/h
-    V[k] = -sp * Math.cos(rad);                       // 北向き km/h
-    S[k] = sp;
-    zs += H[`geopotential_height_${hPa}hPa`][h];
-    if (sp > smax) smax = sp;
+  if (!r.ok) {
+    let why = `HTTP ${r.status}`;
+    try { const e = await r.json(); if (e.reason) why += `: ${e.reason}`; } catch (_) {}
+    throw new Error(why);
   }
-  return { U, V, S, nx: NX, ny: NY, box, hPa,
-           zMean: zs / n, flMean: zs / n / 0.3048 / 100,
-           maxKt: smax * KMH_KT, time: new Date(ts[h] * 1000) };
+  const js = await r.json();
+  const ts = js[0].hourly.time, n = NX * NY;
+
+  const hours = ts.map((t, h) => {
+    const U = new Float32Array(n), V = new Float32Array(n), S = new Float32Array(n);
+    let zs = 0, smax = 0, ok = 0;
+    for (let k = 0; k < n; k++) {
+      const H = js[k].hourly;
+      const sp = H[`wind_speed_${hPa}hPa`][h];       // km/h
+      const di = H[`wind_direction_${hPa}hPa`][h];   // 風が吹いてくる方位[度]
+      if (sp == null || di == null) continue;
+      const rad = di * Math.PI / 180;
+      /* 気象の風向は「吹いてくる方角」。進む向きは逆。 */
+      U[k] = -sp * Math.sin(rad);                    // 東向き km/h
+      V[k] = -sp * Math.cos(rad);                    // 北向き km/h
+      S[k] = sp;
+      const z = H[`geopotential_height_${hPa}hPa`][h];
+      if (z != null) { zs += z; ok++; }
+      if (sp > smax) smax = sp;
+    }
+    const zm = ok ? zs / ok : 0;
+    return { U, V, S, nx: NX, ny: NY, box, hPa,
+             zMean: zm, flMean: zm / 0.3048 / 100,
+             maxKt: smax * KMH_KT, time: new Date(t * 1000) };
+  });
+  return { hPa, hours };
+}
+
+/** その時刻にいちばん近い 1 時間を選ぶ。 */
+export function pickHour(W, when) {
+  const want = when.getTime();
+  let h = 0;
+  for (let k = 1; k < W.hours.length; k++)
+    if (Math.abs(W.hours[k].time - want) < Math.abs(W.hours[h].time - want)) h = k;
+  return h;
 }
 
 /** 格子から双線形で引く。箱の外なら null。 */

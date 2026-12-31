@@ -37,10 +37,6 @@ canvas.drag{cursor:grabbing}
 body.bare #ctl,body.bare #cred{display:none}
 #ctl .lab{font-size:10px;letter-spacing:.09em;color:var(--dim);margin:0 0 5px}
 #ctl .lab:not(:first-child){margin-top:11px}
-.seg{display:flex;border:1px solid var(--line);border-radius:6px;overflow:hidden}
-.seg button{flex:1;border:0;background:transparent;color:var(--fg);font:inherit;
-  font-size:11px;padding:5px 2px;cursor:pointer}
-.seg button.on{background:var(--accent);color:#06101d;font-weight:600}
 .rowc{display:flex;align-items:center;gap:8px;margin-top:9px}
 .rowc input[type=range]{flex:1;min-width:0;accent-color:var(--accent)}
 .rowc span{font-size:10.5px;color:var(--dim);width:36px;text-align:right}
@@ -111,14 +107,6 @@ label.ck input{accent-color:var(--accent)}
 <button class="panel" id="gear" title="操作を隠す／出す">✕</button>
 
 <div class="panel" id="ctl">
-  <p class="lab">雲の形</p>
-  <div class="seg" id="segShape">
-    <button data-v="0">なめらか</button>
-    <button data-v="1" class="on">ブロック</button>
-  </div>
-  <div class="rowc" id="bsRow">
-    <input type="range" id="bsize" min="1" max="10" step="1" value="4">
-    <span id="bsizeV">4</span></div>
   <p class="lab">高さの強調</p>
   <div class="rowc"><input type="range" id="vex" min="2" max="60" step="1" value="12">
     <span id="vexV">12×</span></div>
@@ -161,7 +149,7 @@ import { fetchProfiles, buildFrame } from "./live.js";
 import { buildGround, pickProduct, PRODUCT } from "./ground.js";
 import { sunElevation } from "./rgb.js";
 import { fetchTimes, nearest, buildTiles } from "./nowcast.js";
-import { LEVELS, BANDS, bandOf, fetchWind, streamlines } from "./wind.js";
+import { LEVELS, BANDS, bandOf, fetchWind, pickHour, streamlines } from "./wind.js";
 const $=i=>document.getElementById(i);
 /* 配信用に組み直したときは index.html の隣に data/ が来るので、
    build_site.py が window.WX_BASE を差し込んで上書きする。 */
@@ -174,76 +162,23 @@ const jst=s=>{const d=new Date(tms(s)+324e5),p=n=>String(n).padStart(2,"0");
 const mercY=lat=>Math.log(Math.tan(Math.PI/4+lat*Math.PI/360));
 
 let gl,obs,base,TL=[],cur=0,playing=null;
-let texTop,texMap,texSat,progCloud,progBlock,progMap,progSat,progLine,progPt,idxBuf,nIdx=0;
+let texTop,texMap,texSat,progBlock,progMap,progSat,progLine,progPt;
 let satFor=-1, satBusy=false;      // いま texSat に載っている枠と、取得中かどうか
 let texNow, nowFor=-1, nowBusy=false;
-let WIND=null, windBusy=false;
+let WIND=null, windBusy=false, windHour=-1;
+const windCache=new Map();   // 層ごとに1回だけ取る
 let windBand=[];        // 風速の段ごとの {vao, n}
 let windTip=null;       // 流線の先端（向きを示す点）
 let coast=null;
 let bmp=[],cpu=null;                       // フレームの画像と、CPU 側の現フレーム
-let st={vex:12,fc:true,shape:1,bsize:4,coast:true,sat:false,alpha:100,rain:false,wind:0};
+/* ブロックは格子ひとつにつき1個で固定。選べるようにしていたが、
+   読むべき形はひとつに決まっているので外した。 */
+const BSIZE=1;
+let st={vex:12,coast:true,sat:false,alpha:100,rain:false,wind:0};
 let cam={az:0.0,el:0.58,dist:1.24,tx:0,ty:0},drag=null,need=true;
 let GEO={};                                 // 箱の寸法と緯度経度の対応
 
 /* ======================================================= シェーダ */
-const V_CLOUD=`#version 300 es
-precision highp float;
-uniform sampler2D uTop;
-uniform mat4 uMVP;
-uniform vec2 uN;            // 格子の数 (nx, ny)
-uniform vec4 uBox;          // lon0, lat0, dlon, dlat
-uniform vec3 uGeo;          // sx, sy, zscale
-uniform vec2 uMy;           // my0, (my1-my0)
-out vec2 vUv; out float vH; out float vM;
-void main(){
-  float i=mod(float(gl_VertexID), uN.x);
-  float j=floor(float(gl_VertexID)/uN.x);
-  float s=i/(uN.x-1.0), t=j/(uN.y-1.0);
-  vUv=vec2(s, 1.0-t);
-  vec4 c=texture(uTop, vUv);
-  vH=c.r; vM=c.a;
-  float lat=uBox.y+t*uBox.w;
-  float my=log(tan(0.78539816+lat*0.0087266463));
-  float v=(my-uMy.x)/uMy.y;
-  gl_Position=uMVP*vec4((s-0.5)*uGeo.x, (v-0.5)*uGeo.y, c.r*uGeo.z, 1.0);
-}`;
-
-const F_CLOUD=`#version 300 es
-precision highp float;
-uniform sampler2D uTop;
-uniform vec2 uTexel;
-uniform float uRelief;
-uniform float uAlpha;
-in vec2 vUv; in float vH; in float vM;
-out vec4 o;
-vec3 ramp(float t){
-  t=clamp(t,0.0,1.0);
-  const int N=6; float ps[6]; vec3 cs[6];
-  ps[0]=0.00; cs[0]=vec3(0.620,0.659,0.710);
-  ps[1]=0.21; cs[1]=vec3(0.949,0.961,0.969);
-  ps[2]=0.42; cs[2]=vec3(0.980,0.882,0.439);
-  ps[3]=0.63; cs[3]=vec3(0.949,0.600,0.247);
-  ps[4]=0.83; cs[4]=vec3(0.851,0.251,0.212);
-  ps[5]=1.00; cs[5]=vec3(0.659,0.106,0.361);
-  vec3 c=cs[5];
-  for(int k=1;k<N;k++){ if(t<=ps[k]){
-    c=mix(cs[k-1],cs[k],(t-ps[k-1])/max(ps[k]-ps[k-1],1e-6)); break; } }
-  return c;
-}
-void main(){
-  if(vM<0.75) discard;                     // 晴天と欠測は描かない
-  float hl=texture(uTop,vUv-vec2(uTexel.x,0.0)).r;
-  float hr=texture(uTop,vUv+vec2(uTexel.x,0.0)).r;
-  float hd=texture(uTop,vUv+vec2(0.0,uTexel.y)).r;
-  float hu=texture(uTop,vUv-vec2(0.0,uTexel.y)).r;
-  vec3 n=normalize(vec3(-(hr-hl)*uRelief, -(hu-hd)*uRelief, 1.0));
-  float lam=clamp(dot(n,normalize(vec3(-0.40,-0.38,0.83))),0.0,1.0);
-  vec4 c=texture(uTop,vUv);
-  vec3 col = ramp(vH);
-  o=vec4(col*(0.46+0.76*lam), uAlpha);
-}`;
-
 /* 雲粒を立方体にする。頂点は gl_VertexID から作るので、こちらも
    バッファは要らない。1 セル = 36 頂点（6 面 x 2 三角形）。
    高さは箱の横幅と同じ刻みに丸めてあるので、ちゃんと立方体が積まれる。 */
@@ -529,19 +464,30 @@ async function loadRain(i){
 /* 風。1 層 220KB。層を変えたときと、枠を動かしたときに取り直す。 */
 async function loadWind(i){
   if(!st.wind||windBusy||!TL[i]) return;
-  if(WIND&&WIND.hPa===st.wind&&WIND.forFrame===i) return;
-  windBusy=true;
   const lv=LEVELS.find(l=>l.hPa===st.wind);
-  $("windNote").textContent=`FL${lv.fl}（${lv.hPa}hPa）を取得中…`;
-  try{
-    const W=await fetchWind(st.wind,new Date(tms(TL[i].t)),DOMAIN);
-    W.forFrame=i; WIND=W;
-    buildWind(W);
-    $("windNote").textContent=
-      `FL${W.flMean.toFixed(0)}（${W.hPa}hPa）　最大 ${W.maxKt.toFixed(0)} kt`;
-    need=true;
-  }catch(e){ $("windNote").textContent="取得できませんでした"; console.warn(e); }
-  windBusy=false;
+  const when=new Date(tms(TL[i].t));
+  let set=windCache.get(st.wind);
+  if(!set){
+    windBusy=true;
+    $("windNote").textContent=`FL${lv.fl}（${lv.hPa}hPa）を取得中…`;
+    try{
+      set=await fetchWind(st.wind,DOMAIN);
+      windCache.set(st.wind,set);
+    }catch(e){
+      $("windNote").textContent=`風を取得できませんでした（${e.message}）`;
+      console.warn(e); windBusy=false; return;
+    }
+    windBusy=false;
+    if(st.wind!==lv.hPa) return;        // 待っている間に層を変えられた
+  }
+  /* 流線は時刻が変わったときだけ組み直す。 */
+  const h=pickHour(set,when);
+  if(WIND&&WIND.hPa===st.wind&&windHour===h) return;
+  windHour=h; WIND=set.hours[h];
+  buildWind(WIND);
+  $("windNote").textContent=
+    `FL${WIND.flMean.toFixed(0)}（${WIND.hPa}hPa）　最大 ${WIND.maxKt.toFixed(0)} kt`;
+  need=true;
 }
 
 /* 流線を組む。区間ごとに風速の段へ振り分けて、段ごとに1本のバッファにする。
@@ -695,22 +641,9 @@ function initGL(){
   GEO={lon0,lon1,lat0,lat1,my0,my1,sx,sy:my1-my0,
        nx:obs.dims.nx,ny:obs.dims.ny,flTop:obs.flTop||480};
 
-  progCloud=prog(V_CLOUD,F_CLOUD);
   progBlock=prog(V_BLOCK,F_BLOCK);
   progMap=prog(V_MAP,F_MAP);
   progSat=prog(V_MAP,F_SAT);
-
-  /* 雲のメッシュ。頂点座標は gl_VertexID から作るので、要るのは索引だけ。 */
-  const {nx,ny}=GEO, idx=new Uint32Array((nx-1)*(ny-1)*6);
-  let p=0;
-  for(let j=0;j<ny-1;j++) for(let i=0;i<nx-1;i++){
-    const a=j*nx+i, b=a+1, c=a+nx, d=c+1;
-    idx[p++]=a; idx[p++]=c; idx[p++]=b; idx[p++]=b; idx[p++]=c; idx[p++]=d;
-  }
-  nIdx=p;
-  idxBuf=gl.createBuffer();
-  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,idxBuf);
-  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,idx,gl.STATIC_DRAW);
 
   texTop=gl.createTexture();
   gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D,texTop);
@@ -822,8 +755,7 @@ function draw(){
   }
 
   if(cpu){
-    const blk=st.shape===1;
-    const P=blk?progBlock:progCloud, u=n=>gl.getUniformLocation(P,n);
+    const P=progBlock, u=n=>gl.getUniformLocation(P,n);
     gl.useProgram(P);
     gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D,texTop);
     gl.uniform1i(u("uTop"),0);
@@ -839,20 +771,12 @@ function draw(){
     gl.uniform4f(u("uBox"),GEO.lon0,GEO.lat0,GEO.lon1-GEO.lon0,GEO.lat1-GEO.lat0);
     gl.uniform3f(u("uGeo"),1.0,GEO.sy/GEO.sx,zScale());
     gl.uniform2f(u("uMy"),GEO.my0,GEO.my1-GEO.my0);
-    if(blk){
-      const B=st.bsize;
-      const cx=Math.ceil((GEO.nx-1)/B), cy=Math.ceil((GEO.ny-1)/B);
-      gl.uniform1f(u("uB"),B);
-      gl.uniform1f(u("uCellsX"),cx);
-      /* 横の 1 ブロックと同じ見た目の高さになる刻み = ちゃんと立方体になる */
-      gl.uniform1f(u("uStep"),Math.max(0.012,(B/(GEO.nx-1))/zScale()));
-      gl.drawArrays(gl.TRIANGLES,0,cx*cy*36);
-    } else {
-      gl.uniform2f(u("uTexel"),1/GEO.nx,1/GEO.ny);
-      gl.uniform1f(u("uRelief"),Math.max(28.0, GEO.nx*zScale()*1.6));
-      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,idxBuf);
-      gl.drawElements(gl.TRIANGLES,nIdx,gl.UNSIGNED_INT,0);
-    }
+    const cx=Math.ceil((GEO.nx-1)/BSIZE), cy=Math.ceil((GEO.ny-1)/BSIZE);
+    gl.uniform1f(u("uB"),BSIZE);
+    gl.uniform1f(u("uCellsX"),cx);
+    /* 横の 1 ブロックと同じ見た目の高さになる刻み = ちゃんと立方体になる */
+    gl.uniform1f(u("uStep"),Math.max(0.012,(BSIZE/(GEO.nx-1))/zScale()));
+    gl.drawArrays(gl.TRIANGLES,0,cx*cy*36);
     if(st.alpha<100) gl.disable(gl.BLEND);
   }
   if(st.coast&&progLine&&GEO.coastVao){
@@ -1041,14 +965,6 @@ function bindUI(){
   try{ const v=localStorage.getItem("kumo.bare");
        bare0 = v===null ? innerWidth<=640 : v==="1"; }catch(e){ bare0=innerWidth<=640; }
   if(bare0){ document.body.classList.add("bare"); $("gear").textContent="⚙"; }
-  $("segShape").addEventListener("click",e=>{
-    const b=e.target.closest("button"); if(!b) return;
-    [...e.currentTarget.children].forEach(x=>x.classList.toggle("on",x===b));
-    st.shape=+b.dataset.v;
-    $("bsRow").style.display=st.shape===1?"flex":"none";
-    need=true; });
-  $("bsize").addEventListener("input",e=>{
-    st.bsize=+e.target.value; $("bsizeV").textContent=st.bsize; need=true; });
   $("vex").addEventListener("input",e=>{
     st.vex=+e.target.value; $("vexV").textContent=st.vex+"×"; need=true; });
   $("alpha").addEventListener("input",e=>{
@@ -1057,7 +973,8 @@ function bindUI(){
     +LEVELS.map(l=>`<option value="${l.hPa}">FL${l.fl}（${l.hPa}hPa）</option>`).join("");
   $("windLv").addEventListener("change",e=>{
     st.wind=+e.target.value; need=true;
-    if(st.wind) loadWind(cur); else { WIND=null; windBand=[]; $("windNote").textContent=""; } });
+    if(st.wind){ windHour=-1; loadWind(cur); }
+    else { WIND=null; windBand=[]; $("windNote").textContent=""; } });
   $("rainOn").addEventListener("change",e=>{
     st.rain=e.target.checked; need=true;
     if(st.rain) loadRain(cur); else $("rainNote").textContent=""; });
