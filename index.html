@@ -46,7 +46,9 @@ body.bare #ctl,body.bare #cred{display:none}
 .rowc span{font-size:10.5px;color:var(--dim);width:36px;text-align:right}
 label.ck{display:flex;align-items:center;gap:7px;font-size:11.5px;margin-top:9px;
   cursor:pointer}
-#satNote,#rainNote{font-size:10.5px;color:#8fa6bd;margin-top:4px;min-height:14px}
+#ctl select{width:100%;background:#16202e;color:#dbe6f2;border:1px solid #2d3f55;
+  border-radius:6px;padding:5px 7px;font:inherit;margin-top:4px}
+#satNote,#rainNote,#windNote{font-size:10.5px;color:#8fa6bd;margin-top:4px;min-height:14px}
 label.ck input{accent-color:var(--accent)}
 
 /* ---- 下: 時間軸 ---- */
@@ -127,6 +129,9 @@ label.ck input{accent-color:var(--accent)}
   <div id="satNote"></div>
   <label class="ck"><input type="checkbox" id="rainOn">降水ナウキャスト</label>
   <div id="rainNote"></div>
+  <p class="lab">風</p>
+  <select id="windLv"></select>
+  <div id="windNote"></div>
 </div>
 
 <div class="panel" id="leg">
@@ -146,7 +151,7 @@ label.ck input{accent-color:var(--accent)}
 
 <div id="read"></div>
 <div class="panel" id="cred">雲頂: ひまわり9号 AHI B13 / NOAA Open Data<br>
-  気温: GFS (Open-Meteo)　降水: 気象庁ナウキャスト<br>
+  気温・風: GFS (Open-Meteo)　降水: 気象庁ナウキャスト<br>
   地図: 地理院タイル（国土地理院）</div>
 <div id="msg">読み込み中…</div>
 
@@ -156,6 +161,7 @@ import { fetchProfiles, buildFrame } from "./live.js";
 import { buildGround, pickProduct, PRODUCT } from "./ground.js";
 import { sunElevation } from "./rgb.js";
 import { fetchTimes, nearest, buildTiles } from "./nowcast.js";
+import { LEVELS, BANDS, bandOf, fetchWind, streamlines } from "./wind.js";
 const $=i=>document.getElementById(i);
 /* 配信用に組み直したときは index.html の隣に data/ が来るので、
    build_site.py が window.WX_BASE を差し込んで上書きする。 */
@@ -171,9 +177,12 @@ let gl,obs,base,TL=[],cur=0,playing=null;
 let texTop,texMap,texSat,progCloud,progBlock,progMap,progSat,progLine,progPt,idxBuf,nIdx=0;
 let satFor=-1, satBusy=false;      // いま texSat に載っている枠と、取得中かどうか
 let texNow, nowFor=-1, nowBusy=false;
+let WIND=null, windBusy=false;
+let windBand=[];        // 風速の段ごとの {vao, n}
+let windTip=null;       // 流線の先端（向きを示す点）
 let coast=null;
 let bmp=[],cpu=null;                       // フレームの画像と、CPU 側の現フレーム
-let st={vex:12,fc:true,shape:1,bsize:4,coast:true,sat:false,alpha:100,rain:false};
+let st={vex:12,fc:true,shape:1,bsize:4,coast:true,sat:false,alpha:100,rain:false,wind:0};
 let cam={az:0.0,el:0.58,dist:1.24,tx:0,ty:0},drag=null,need=true;
 let GEO={};                                 // 箱の寸法と緯度経度の対応
 
@@ -319,9 +328,9 @@ precision highp float;
 in vec2 aP;        // この頂点の位置
 in vec2 aD;        // 区間のもう一方の端
 in float aS;       // どちら側へ寄せるか (+1 / -1)
-uniform mat4 uMVP; uniform vec2 uVP; uniform float uW;
+uniform mat4 uMVP; uniform vec2 uVP; uniform float uW; uniform float uZ;
 void main(){
-  vec4 p0=uMVP*vec4(aP,0.0,1.0), p1=uMVP*vec4(aD,0.0,1.0);
+  vec4 p0=uMVP*vec4(aP,uZ,1.0), p1=uMVP*vec4(aD,uZ,1.0);
   vec2 d=(p1.xy/p1.w - p0.xy/p0.w)*uVP;
   vec2 n=(length(d)<1e-6) ? vec2(0.0) : normalize(vec2(-d.y,d.x));
   gl_Position=p0+vec4(n*aS*uW*2.0/uVP*p0.w,0.0,0.0);
@@ -329,8 +338,8 @@ void main(){
 /* 空港の点。こちらは gl_PointSize が効く。 */
 const V_PT=`#version 300 es
 precision highp float;
-in vec2 aP; uniform mat4 uMVP; uniform float uSize;
-void main(){ gl_Position=uMVP*vec4(aP,0.0,1.0); gl_PointSize=uSize; }`;
+in vec2 aP; uniform mat4 uMVP; uniform float uSize; uniform float uZ;
+void main(){ gl_Position=uMVP*vec4(aP,uZ,1.0); gl_PointSize=uSize; }`;
 const F_LINE=`#version 300 es
 precision highp float;
 uniform vec4 uCol; out vec4 o;
@@ -515,6 +524,77 @@ async function loadRain(i){
     }
   }catch(e){ $("rainNote").textContent="取得できませんでした"; console.warn(e); }
   nowBusy=false;
+}
+
+/* 風。1 層 220KB。層を変えたときと、枠を動かしたときに取り直す。 */
+async function loadWind(i){
+  if(!st.wind||windBusy||!TL[i]) return;
+  if(WIND&&WIND.hPa===st.wind&&WIND.forFrame===i) return;
+  windBusy=true;
+  const lv=LEVELS.find(l=>l.hPa===st.wind);
+  $("windNote").textContent=`FL${lv.fl}（${lv.hPa}hPa）を取得中…`;
+  try{
+    const W=await fetchWind(st.wind,new Date(tms(TL[i].t)),DOMAIN);
+    W.forFrame=i; WIND=W;
+    buildWind(W);
+    $("windNote").textContent=
+      `FL${W.flMean.toFixed(0)}（${W.hPa}hPa）　最大 ${W.maxKt.toFixed(0)} kt`;
+    need=true;
+  }catch(e){ $("windNote").textContent="取得できませんでした"; console.warn(e); }
+  windBusy=false;
+}
+
+/* 流線を組む。区間ごとに風速の段へ振り分けて、段ごとに1本のバッファにする。
+   線シェーダの色は uniform ひとつなので、色を変えるには描き分けるしかない。
+   風が変わったときだけ作ればよく、毎フレームの作り直しは要らない。 */
+function buildWind(W){
+  for(const b of windBand) if(b.vao) gl.deleteVertexArray(b.vao);
+  const lines=streamlines(W,DOMAIN);
+  const seg=BANDS.map(()=>[]), tip=[];
+  for(const ln of lines){
+    for(let i=0;i<ln.pts.length-1;i++)
+      ribbon(toPlane(ln.pts[i][0],ln.pts[i][1]),
+             toPlane(ln.pts[i+1][0],ln.pts[i+1][1]),
+             seg[bandOf(ln.kt[i])]);
+    const t=toPlane(ln.tip[0],ln.tip[1]); tip.push(t[0],t[1]);
+  }
+  windBand=seg.map(a=>({vao:a.length?lineVao(new Float32Array(a)):null,n:a.length/5}));
+  windTip=tip.length?{vao:ptVao(new Float32Array(tip)),n:tip.length/2}:null;
+}
+
+function drawWind(M){
+  if(!WIND||!windBand.length) return;
+  const cv2=$("gl"), L=(p,n)=>gl.getUniformLocation(p,n);
+  const z=(WIND.flMean/GEO.flTop)*zScale();
+  gl.useProgram(progLine);
+  gl.uniformMatrix4fv(L(progLine,"uMVP"),false,M);
+  gl.uniform2f(L(progLine,"uVP"),cv2.width,cv2.height);
+  gl.uniform1f(L(progLine,"uZ"),z);
+  /* 海岸線と違って深度は見る。見ないと風がいつも手前に出てしまい、
+     雲頂とジェットのどちらが上なのかが読めなくなる。それが見たいものなので、
+     背の高い Cb に隠れるならそれが正しい。 */
+  gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);
+  for(let k=0;k<BANDS.length;k++){
+    const b=windBand[k]; if(!b.vao) continue;
+    const c=BANDS[k].col;
+    /* 強い風ほど太く。ジェットの芯が自然に浮き上がる。
+       下の雲を隠さないよう、全体には細めで薄めにしてある。 */
+    gl.uniform1f(L(progLine,"uW"),0.7+k*0.32);
+    gl.uniform4f(L(progLine,"uCol"),c[0],c[1],c[2],0.55+k*0.08);
+    gl.bindVertexArray(b.vao);
+    gl.drawArrays(gl.TRIANGLES,0,b.n);
+  }
+  if(windTip){
+    gl.useProgram(progPt);
+    gl.uniformMatrix4fv(L(progPt,"uMVP"),false,M);
+    gl.uniform1f(L(progPt,"uZ"),z);
+    gl.uniform1f(L(progPt,"uSize"),2.4);
+    gl.uniform4f(L(progPt,"uCol"),1.0,1.0,1.0,0.95);
+    gl.bindVertexArray(windTip.vao);
+    gl.drawArrays(gl.POINTS,0,windTip.n);
+  }
+  gl.bindVertexArray(null);
+  gl.disable(gl.BLEND);
 }
 
 function upload(i){
@@ -782,6 +862,7 @@ function draw(){
     gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);
     const cv2=$("gl");
     gl.uniform2f(gl.getUniformLocation(progLine,"uVP"),cv2.width,cv2.height);
+    gl.uniform1f(gl.getUniformLocation(progLine,"uZ"),0.0);
     /* まず濃い縁取りを少し太く、その上に明るい線を重ねる。
        明るい雲の上でも暗い海の上でも、どちらでも輪郭が消えない。 */
     gl.bindVertexArray(GEO.coastVao);
@@ -795,6 +876,7 @@ function draw(){
 
     gl.useProgram(progPt);
     gl.uniformMatrix4fv(gl.getUniformLocation(progPt,"uMVP"),false,M);
+    gl.uniform1f(gl.getUniformLocation(progPt,"uZ"),0.0);
     gl.bindVertexArray(GEO.apVao);
     gl.uniform1f(gl.getUniformLocation(progPt,"uSize"),9.0);
     gl.uniform4f(gl.getUniformLocation(progPt,"uCol"),0.02,0.09,0.16,0.9);
@@ -805,6 +887,7 @@ function draw(){
     gl.bindVertexArray(null);
     gl.disable(gl.BLEND); gl.enable(gl.DEPTH_TEST);
   }
+  if(st.wind) drawWind(M);
   requestAnimationFrame(draw);
 }
 /* FL480 を箱の幅の何割にするか。1× が実スケール。 */
@@ -830,6 +913,7 @@ function setCur(i,noScrub){
   getFrame(cur).then(b=>{ if(b&&cur===(TL.indexOf(e))) upload(cur); });
   loadSat(cur);
   loadRain(cur);
+  loadWind(cur);
   for(let k=1;k<=3;k++){ getFrame(cur+k); getFrame(cur-k); }
 }
 
@@ -969,6 +1053,11 @@ function bindUI(){
     st.vex=+e.target.value; $("vexV").textContent=st.vex+"×"; need=true; });
   $("alpha").addEventListener("input",e=>{
     st.alpha=+e.target.value; $("alphaV").textContent=st.alpha+"%"; need=true; });
+  $("windLv").innerHTML='<option value="0">出さない</option>'
+    +LEVELS.map(l=>`<option value="${l.hPa}">FL${l.fl}（${l.hPa}hPa）</option>`).join("");
+  $("windLv").addEventListener("change",e=>{
+    st.wind=+e.target.value; need=true;
+    if(st.wind) loadWind(cur); else { WIND=null; windBand=[]; $("windNote").textContent=""; } });
   $("rainOn").addEventListener("change",e=>{
     st.rain=e.target.checked; need=true;
     if(st.rain) loadRain(cur); else $("rainNote").textContent=""; });
