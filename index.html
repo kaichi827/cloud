@@ -46,7 +46,7 @@ body.bare #ctl,body.bare #cred{display:none}
 .rowc span{font-size:10.5px;color:var(--dim);width:36px;text-align:right}
 label.ck{display:flex;align-items:center;gap:7px;font-size:11.5px;margin-top:9px;
   cursor:pointer}
-#satNote{font-size:10.5px;color:#8fa6bd;margin-top:4px;min-height:14px}
+#satNote,#rainNote{font-size:10.5px;color:#8fa6bd;margin-top:4px;min-height:14px}
 label.ck input{accent-color:var(--accent)}
 
 /* ---- 下: 時間軸 ---- */
@@ -125,6 +125,8 @@ label.ck input{accent-color:var(--accent)}
     <span id="alphaV">100%</span></div>
   <label class="ck"><input type="checkbox" id="satOn">地面に衛星画像</label>
   <div id="satNote"></div>
+  <label class="ck"><input type="checkbox" id="rainOn">降水ナウキャスト</label>
+  <div id="rainNote"></div>
 </div>
 
 <div class="panel" id="leg">
@@ -144,7 +146,8 @@ label.ck input{accent-color:var(--accent)}
 
 <div id="read"></div>
 <div class="panel" id="cred">雲頂: ひまわり9号 AHI B13 / NOAA Open Data<br>
-  気温: GFS (Open-Meteo)　地図: 地理院タイル（国土地理院）</div>
+  気温: GFS (Open-Meteo)　降水: 気象庁ナウキャスト<br>
+  地図: 地理院タイル（国土地理院）</div>
 <div id="msg">読み込み中…</div>
 
 <script type="module">
@@ -152,6 +155,7 @@ import { latestSlot } from "./hsd.js";
 import { fetchProfiles, buildFrame } from "./live.js";
 import { buildGround, pickProduct, PRODUCT } from "./ground.js";
 import { sunElevation } from "./rgb.js";
+import { fetchTimes, nearest, buildTiles } from "./nowcast.js";
 const $=i=>document.getElementById(i);
 /* 配信用に組み直したときは index.html の隣に data/ が来るので、
    build_site.py が window.WX_BASE を差し込んで上書きする。 */
@@ -166,9 +170,10 @@ const mercY=lat=>Math.log(Math.tan(Math.PI/4+lat*Math.PI/360));
 let gl,obs,base,TL=[],cur=0,playing=null;
 let texTop,texMap,texSat,progCloud,progBlock,progMap,progSat,progLine,progPt,idxBuf,nIdx=0;
 let satFor=-1, satBusy=false;      // いま texSat に載っている枠と、取得中かどうか
+let texNow, nowFor=-1, nowBusy=false;
 let coast=null;
 let bmp=[],cpu=null;                       // フレームの画像と、CPU 側の現フレーム
-let st={vex:12,fc:true,shape:1,bsize:4,coast:true,sat:false,alpha:100};
+let st={vex:12,fc:true,shape:1,bsize:4,coast:true,sat:false,alpha:100,rain:false};
 let cam={az:0.0,el:0.58,dist:1.24,tx:0,ty:0},drag=null,need=true;
 let GEO={};                                 // 箱の寸法と緯度経度の対応
 
@@ -480,6 +485,38 @@ async function loadSat(i){
   satBusy=false;
 }
 
+/* 降水ナウキャスト。地図タイルと同じ範囲・同じ並びなので、板は地図のを使い回す。
+   36 枚で 40KB 程度と軽いので、枠を動かすたびに取り直してよい。 */
+async function loadRain(i){
+  if(!st.rain||nowBusy||i===nowFor||!TL[i]||!base) return;
+  nowBusy=true;
+  try{
+    const list=await fetchTimes();
+    const hit=nearest(list,new Date(tms(TL[i].t)));
+    if(!hit){ $("rainNote").textContent="その時刻の降水データはありません"; nowFor=i; }
+    else{
+      const r=await buildTiles(hit.entry,base);
+      if(!texNow){
+        texNow=gl.createTexture();
+        gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D,texNow);
+        for(const q of [gl.TEXTURE_WRAP_S,gl.TEXTURE_WRAP_T])
+          gl.texParameteri(gl.TEXTURE_2D,q,gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
+      }
+      gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D,texNow);
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,false);
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL,false);
+      gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA8,gl.RGBA,gl.UNSIGNED_BYTE,r.canvas);
+      gl.activeTexture(gl.TEXTURE0);
+      nowFor=i; need=true;
+      $("rainNote").textContent=`降水 ${jst(r.time.toISOString())} JST`
+        +(hit.gapMin>=1?`（${hit.gapMin.toFixed(0)}分ずれ）`:"");
+    }
+  }catch(e){ $("rainNote").textContent="取得できませんでした"; console.warn(e); }
+  nowBusy=false;
+}
+
 function upload(i){
   const b=bmp[i]; if(!b) return;
   gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D,texTop);
@@ -690,6 +727,20 @@ function draw(){
     gl.activeTexture(gl.TEXTURE0);
   }
 
+  if(st.rain&&texNow&&nowFor===cur&&GEO.mapVao){
+    gl.useProgram(progSat);
+    gl.uniformMatrix4fv(gl.getUniformLocation(progSat,"uMVP"),false,M);
+    gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D,texNow);
+    gl.uniform1i(gl.getUniformLocation(progSat,"uMap"),3);
+    gl.disable(gl.DEPTH_TEST);
+    gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);
+    gl.bindVertexArray(GEO.mapVao);
+    gl.drawArrays(gl.TRIANGLES,0,6);
+    gl.bindVertexArray(null);
+    gl.disable(gl.BLEND); gl.enable(gl.DEPTH_TEST);
+    gl.activeTexture(gl.TEXTURE0);
+  }
+
   if(cpu){
     const blk=st.shape===1;
     const P=blk?progBlock:progCloud, u=n=>gl.getUniformLocation(P,n);
@@ -698,12 +749,11 @@ function draw(){
     gl.uniform1i(u("uTop"),0);
     gl.uniformMatrix4fv(u("uMVP"),false,M);
     gl.uniform1f(u("uAlpha"),st.alpha/100);
-    /* 半透明にすると、ブロック同士の前後が崩れる。深度を書かないことで
-       「ひとかたまりのガラス」として見せる。地面と海岸線は先に描いてあるので
-       そちらは正しく透ける。 */
+    /* 半透明でも深度は書いたままにする。書かないと奥のブロックまで全部
+       重なって見えて、もやのようにぼやける。書いておけば各画素で
+       いちばん手前の面だけが残り、形がはっきりしたまま下の地図が透ける。 */
     if(st.alpha<100){
       gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);
-      gl.depthMask(false);
     }
     gl.uniform2f(u("uN"),GEO.nx,GEO.ny);
     gl.uniform4f(u("uBox"),GEO.lon0,GEO.lat0,GEO.lon1-GEO.lon0,GEO.lat1-GEO.lat0);
@@ -723,7 +773,7 @@ function draw(){
       gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,idxBuf);
       gl.drawElements(gl.TRIANGLES,nIdx,gl.UNSIGNED_INT,0);
     }
-    if(st.alpha<100){ gl.depthMask(true); gl.disable(gl.BLEND); }
+    if(st.alpha<100) gl.disable(gl.BLEND);
   }
   if(st.coast&&progLine&&GEO.coastVao){
     gl.useProgram(progLine);
@@ -779,6 +829,7 @@ function setCur(i,noScrub){
     : `ひまわり9号 B13　${mins<=0?"最新":mins+"分前"}${top}${cf}`;
   getFrame(cur).then(b=>{ if(b&&cur===(TL.indexOf(e))) upload(cur); });
   loadSat(cur);
+  loadRain(cur);
   for(let k=1;k<=3;k++){ getFrame(cur+k); getFrame(cur-k); }
 }
 
@@ -918,6 +969,9 @@ function bindUI(){
     st.vex=+e.target.value; $("vexV").textContent=st.vex+"×"; need=true; });
   $("alpha").addEventListener("input",e=>{
     st.alpha=+e.target.value; $("alphaV").textContent=st.alpha+"%"; need=true; });
+  $("rainOn").addEventListener("change",e=>{
+    st.rain=e.target.checked; need=true;
+    if(st.rain) loadRain(cur); else $("rainNote").textContent=""; });
   $("satOn").addEventListener("change",e=>{
     st.sat=e.target.checked; need=true;
     if(st.sat) loadSat(cur); else $("satNote").textContent=""; });
