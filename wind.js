@@ -19,7 +19,10 @@ export const LEVELS = [
   { hPa: 200, fl: 390 },
 ];
 
-const NX = 21, NY = 18;
+/* Open-Meteo の負荷は「地点数 x 変数の数」で効く。21x18x3 だと 1 回で
+   1 日ぶんの枠のかなりを食い、すぐ HTTP 429 に当たった。
+   ジェットは幅数百 km の広い構造なので、2.2 度でも芯の位置と強さは捉えられる。 */
+const NX = 13, NY = 11;
 const KMH_KT = 0.539957;
 
 /* 1 つの層につき 1 回だけ取って、全時刻ぶんを持っておく。
@@ -38,6 +41,9 @@ export async function fetchWind(hPa, box) {
     + `?latitude=${lats.join(",")}&longitude=${lons.join(",")}`
     + `&hourly=${v.join(",")}&models=gfs_global&timeformat=unixtime`
     + "&past_hours=6&forecast_hours=3&timezone=UTC";
+  const ck = `wx3d.wind.${hPa}.${NX}x${NY}.${Math.floor(Date.now() / 36e5)}`;
+  const hit = cacheGet(ck);
+  if (hit) return revive(hit, box);
   const r = await fetch(u, { signal: AbortSignal.timeout(30000) });
   if (!r.ok) {
     let why = `HTTP ${r.status}`;
@@ -69,7 +75,30 @@ export async function fetchWind(hPa, box) {
              zMean: zm, flMean: zm / 0.3048 / 100,
              maxKt: smax * KMH_KT, time: new Date(t * 1000) };
   });
+  cachePut(ck, { hPa, hours: hours.map(h => ({
+    U: Array.from(h.U), V: Array.from(h.V), S: Array.from(h.S),
+    zMean: h.zMean, maxKt: h.maxKt, t: +h.time })) });
   return { hPa, hours };
+}
+
+/* GFS は 1 時間刻みなので、1 時間取っておけば中身は変わらない。
+   同じ層を何度も取りに行って回数制限に当たるのを防ぐ。 */
+function cacheGet(k) {
+  try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : null; }
+  catch (_) { return null; }
+}
+function cachePut(k, v) {
+  try {
+    for (const o of Object.keys(localStorage))
+      if (o.startsWith("wx3d.wind.") && o !== k) localStorage.removeItem(o);
+    localStorage.setItem(k, JSON.stringify(v));
+  } catch (_) { /* 容量切れや無効化は黙って諦める */ }
+}
+function revive(c, box) {
+  return { hPa: c.hPa, hours: c.hours.map(h => ({
+    U: Float32Array.from(h.U), V: Float32Array.from(h.V), S: Float32Array.from(h.S),
+    nx: NX, ny: NY, box, hPa: c.hPa, zMean: h.zMean,
+    flMean: h.zMean / 0.3048 / 100, maxKt: h.maxKt, time: new Date(h.t) })) };
 }
 
 /** その時刻にいちばん近い 1 時間を選ぶ。 */

@@ -33,13 +33,13 @@ export async function fetchProfiles(when, box, nLon = 3, nLat = 4) {
   const vars = ["temperature_2m"];
   for (const p of PL) vars.push(`temperature_${p}hPa`, `geopotential_height_${p}hPa`);
 
-  const day = when.toISOString().slice(0, 10);
+  /* 1 日ぶんもらうと重みが 24 倍かかる。要るのは直近の数時間だけ。 */
   const u = "https://api.open-meteo.com/v1/forecast"
     + `?latitude=${lats.map((v) => v.toFixed(2)).join(",")}`
     + `&longitude=${lons.map((v) => v.toFixed(2)).join(",")}`
     + `&hourly=${vars.join(",")}&models=gfs_global&timeformat=unixtime`
-    + `&start_date=${day}&end_date=${day}&timezone=UTC`;
-  const r = await fetch(u);
+    + "&past_hours=6&forecast_hours=3&timezone=UTC";
+  const r = await fetch(u, { signal: AbortSignal.timeout(30000) });
   if (!r.ok) throw new Error(`Open-Meteo HTTP ${r.status}`);
   let js = await r.json();
   if (!Array.isArray(js)) js = [js];                  // 1点だけだと配列で来ない
@@ -197,4 +197,42 @@ export async function buildFrame(slot, jp, P, box, nx, ny, flTop, decompress, st
   const d = parseHSD(raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength),
                      { stride });
   return { rgba: toRGBA(regrid(d, stride, box, nx, ny), P, box, nx, ny, flTop), meta: d };
+}
+
+/* ------------------------------------------------------- 気温が取れないとき
+
+ * Open-Meteo が落ちていたり回数制限に当たったりすると、雲頂 FL が一切出せない。
+ * 無料の API ひとつでこの道具が死ぬのは困るので、標準大気で代役を立てる。
+ * 実際の気団を見ていないぶん荒いが、出ないよりはるかにましで、
+ * 使っているあいだは画面にそう書く。
+ */
+function isaZ(hPa) {
+  return hPa >= 226.32 ? 44330.8 * (1 - Math.pow(hPa / 1013.25, 0.190263))
+                       : 11000 + 6341.62 * Math.log(226.32 / hPa);
+}
+function isaT(z) { return z < 11000 ? 288.15 - 0.0065 * z : 216.65; }
+
+export function isaProfiles(box, nLon = 3, nLat = 4) {
+  const lons = [], lats = [];
+  for (let j = 0; j < nLat; j++) for (let i = 0; i < nLon; i++) {
+    lons.push(box.lon0 + (box.lon1 - box.lon0) * i / (nLon - 1));
+    lats.push(box.lat0 + (box.lat1 - box.lat0) * j / (nLat - 1));
+  }
+  const np = PL.length, n = lons.length;
+  const T = new Float32Array(np * n), Z = new Float32Array(np * n);
+  const tsfc = new Float32Array(n).fill(288.15);
+  for (let s = 0; s < n; s++) for (let k = 0; k < np; k++) {
+    const z = isaZ(PL[k]);
+    Z[k * n + s] = z; T[k * n + s] = isaT(z);
+  }
+  return { lons, lats, nLon, nLat, np, T, Z, tsfc, box,
+           validTime: new Date(), isa: true };
+}
+
+/** 中身に穴があれば使わない。null 混じりのまま通すと FL が出鱈目になる。 */
+export function profileOk(P) {
+  if (!P) return false;
+  for (const a of [P.T, P.Z, P.tsfc])
+    for (let i = 0; i < a.length; i++) if (!isFinite(a[i])) return false;
+  return true;
 }

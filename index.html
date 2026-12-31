@@ -44,6 +44,9 @@ label.ck{display:flex;align-items:center;gap:7px;font-size:11.5px;margin-top:9px
   cursor:pointer}
 #ctl select{width:100%;background:#16202e;color:#dbe6f2;border:1px solid #2d3f55;
   border-radius:6px;padding:5px 7px;font:inherit;margin-top:4px}
+#isaWarn{position:fixed;left:50%;transform:translateX(-50%);bottom:148px;z-index:7;
+  background:rgba(120,60,20,.92);color:#ffd9a8;font-size:11px;padding:5px 11px;
+  border-radius:999px;pointer-events:none}
 #satNote,#rainNote,#windNote{font-size:10.5px;color:#8fa6bd;margin-top:4px;min-height:14px}
 label.ck input{accent-color:var(--accent)}
 
@@ -145,7 +148,7 @@ label.ck input{accent-color:var(--accent)}
 
 <script type="module">
 import { latestSlot } from "./hsd.js";
-import { fetchProfiles, buildFrame } from "./live.js";
+import { fetchProfiles, buildFrame, isaProfiles, profileOk } from "./live.js";
 import { buildGround, pickProduct, PRODUCT } from "./ground.js";
 import { sunElevation } from "./rgb.js";
 import { fetchTimes, nearest, buildTiles } from "./nowcast.js";
@@ -181,7 +184,12 @@ const FT=[]; let ftLast=0;
 function watchSpeed(){
   const t=performance.now();
   if(ftLast){
-    FT.push(t-ftLast);
+    const dt=t-ftLast;
+    /* 描くものが無いあいだ draw() は何もしないので、次に描いたときの間隔は
+       秒単位になる。それを「遅い」と数えていたせいで、速い機械でも
+       勝手にブロックが粗くなっていた。続けて描いているときだけ測る。 */
+    if(dt>400){ ftLast=t; return; }
+    FT.push(dt);
     if(FT.length>12){
       FT.shift();
       const m=[...FT].sort((a,b)=>a-b)[6];
@@ -387,7 +395,33 @@ async function loadAll(){
     obs.frames.push({time:t.toISOString().slice(0,16)+"Z", slot:t, jp:1});
   }
   /* 気温プロファイルは枠ごとに変わらないので 1 回だけ取る */
-  PROF=await fetchProfiles(slot,DOMAIN);
+  /* 気温は 1 時間取っておく。GFS は 1 時間刻みなので中身は変わらないし、
+     読み直すたびに叩いていると回数制限に当たる。 */
+  const pk=`wx3d.prof.${Math.floor(Date.now()/36e5)}`;
+  PROF=null;
+  try{
+    const c=localStorage.getItem(pk);
+    if(c){ const o=JSON.parse(c);
+      PROF={...o, T:Float32Array.from(o.T), Z:Float32Array.from(o.Z),
+            tsfc:Float32Array.from(o.tsfc), box:DOMAIN, validTime:new Date(o.vt)}; }
+  }catch(e){}
+  if(!profileOk(PROF)){
+    try{
+      PROF=await fetchProfiles(slot,DOMAIN);
+      if(!profileOk(PROF)) throw new Error("気温に欠けがあります");
+      try{
+        for(const o of Object.keys(localStorage))
+          if(o.startsWith("wx3d.prof.")) localStorage.removeItem(o);
+        localStorage.setItem(pk,JSON.stringify({...PROF,
+          T:Array.from(PROF.T), Z:Array.from(PROF.Z), tsfc:Array.from(PROF.tsfc),
+          box:undefined, vt:+PROF.validTime}));
+      }catch(e){}
+    }catch(e){
+      /* ここで諦めると雲頂 FL が一切出ない。標準大気で代役を立てる。 */
+      console.warn("気温が取れないので標準大気で代用:",e.message);
+      PROF=isaProfiles(DOMAIN);
+    }
+  }
   try{ base=await (await fetch(`${BASE}/basemap.json`)).json(); }catch(e){ base=null; }
   try{ coast=await (await fetch(`${BASE}/coast.json`)).json(); }catch(e){ coast=null; }
 }
@@ -1077,6 +1111,11 @@ function pick(e){
     let k=TL.length-1;
     for(let i=TL.length-1;i>=0;i--) if(TL[i].k==="obs"){k=i;break;}
     setCur(k);
+    if(PROF&&PROF.isa){
+      const w=document.createElement("div"); w.id="isaWarn";
+      w.textContent="気温データが取れないため標準大気で概算しています";
+      document.body.appendChild(w);
+    }
     say("地図を描いています…");
     buildCoast();
     buildMap();
